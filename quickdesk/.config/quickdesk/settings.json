@@ -12,9 +12,9 @@
     "opacity": 1
   },
   "weather": {
-    "latitude": 52.22977,
-    "longitude": 21.01178,
-    "name": "Warsaw"
+    "latitude": 53.90019,
+    "longitude": 27.56653,
+    "name": "Minsk"
   },
   "battery": {
     "command": [
@@ -25,7 +25,26 @@
     ]
   },
   "layouts": {
-    "0x83AD": [],
+    "0x83AD": [
+      {
+        "type": "calendar",
+        "monitor": "0x83AD",
+        "anchor": "top-right",
+        "x": -0.0167,
+        "y": 0.0774,
+        "scale": 0.89,
+        "style": "card"
+      },
+      {
+        "type": "weather",
+        "monitor": "0x83AD",
+        "anchor": "bottom-right",
+        "x": -0.0167,
+        "y": -0.0267,
+        "scale": 1,
+        "days": 7
+      }
+    ],
     "0x83AD + LG FHD + Mi Monitor": []
   }
 }
