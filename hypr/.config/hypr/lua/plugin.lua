@@ -24,7 +24,11 @@ if hl.plugin.hymission then
 hl.config({
 	plugin = {
 		hymission = {
-			outer_padding = 92,
+			outer_padding_top = 92,
+			outer_padding_right = 92,
+			outer_padding_bottom = 112,
+			outer_padding_left = 92,
+			row_spacing = 80,
 			layout_engine = "grid",
 			toggle_switch_mode = 0,
 			hide_hyprbars_during_overview = 1,
