@@ -17,7 +17,8 @@ hl.on("hyprland.start", function()
 	os.execute("~/.config/binc/glass sync") -- до waybar/swaync: их стили импортируют ~/.cache/glass/*
 	daemon("hypridle")
 	daemon("awww-daemon") -- сам восстанавливает последние обои
-	daemon("swaync")
+	-- Один экземпляр: ручной запуск и D-Bus-активация используют один штатный юнит.
+	hl.exec_cmd("systemctl --user start swaync.service")
 	daemon("hyprsunset") -- ночной режим, только вручную (Super+N)
 	-- polkit: один агент на сессию, обслуживает и KDE-приложения (btrfs-assistant). Бинарник не в PATH,
 	-- поэтому через юнит пакета (start, не enable).
