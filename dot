@@ -223,7 +223,8 @@ dot — управление dotfiles ($DOT)
   dot check  [pkg…]     проверить, что все ссылки на месте
   dot adopt  pkg…       забрать в репо файлы, которые приложение заменило
   dot list              список пакетов
-  dot install [args…]   установка system + выбранных user/hardware (bootstrap)
+  dot install [args…]   меню установки; компоненты: kitty nvim zsh
+  dot install --desktop  полное окружение Arch + выбранные user/hardware
   dot plan [args…]      план установки без изменений
 
   dot smw status       show installed and recorded SMW versions

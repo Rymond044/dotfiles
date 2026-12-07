@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "base": {
+    "apt": ["ca-certificates", "git", "curl", "tar", "xz-utils", "unzip", "fontconfig"],
+    "pacman": ["ca-certificates", "git", "curl", "tar", "xz", "unzip", "fontconfig"],
+    "dnf": ["ca-certificates", "git", "curl", "tar", "xz", "unzip", "fontconfig"],
+    "zypper": ["ca-certificates", "git", "curl", "tar", "xz", "unzip", "fontconfig"]
+  },
+  "components": {
+    "kitty": {
+      "label": "Kitty terminal and CaskaydiaMono Nerd Font",
+      "packages": {"apt": ["kitty"], "pacman": ["kitty"], "dnf": ["kitty"], "zypper": ["kitty"]},
+      "minimum": "0.43.0"
+    },
+    "nvim": {
+      "label": "Neovim with LazyVim and a static theme",
+      "packages": {
+        "apt": ["neovim", "ripgrep", "fd-find", "fzf", "build-essential", "python3-venv", "nodejs", "npm"],
+        "pacman": ["neovim", "ripgrep", "fd", "fzf", "base-devel", "python", "nodejs", "npm"],
+        "dnf": ["neovim", "ripgrep", "fd-find", "fzf", "gcc", "gcc-c++", "make", "python3", "nodejs", "npm"],
+        "zypper": ["neovim", "ripgrep", "fd", "fzf", "gcc", "gcc-c++", "make", "python3", "nodejs", "npm"]
+      },
+      "minimum": "0.11.2",
+      "node_minimum": "22.0.0",
+      "tool_minimums": {"tree-sitter": "0.26.1"},
+      "fallback_tools": {"apt": ["tree-sitter"], "pacman": ["tree-sitter"], "dnf": ["tree-sitter"], "zypper": ["tree-sitter"]}
+    },
+    "zsh": {
+      "label": "Zsh, Oh My Zsh plugins, Starship, eza and trash-cli",
+      "packages": {
+        "apt": ["zsh", "trash-cli"],
+        "pacman": ["zsh", "trash-cli", "eza", "starship"],
+        "dnf": ["zsh", "trash-cli", "eza", "starship"],
+        "zypper": ["zsh", "trash-cli"]
+      },
+      "fallback_tools": {"apt": ["eza", "starship"], "zypper": ["eza", "starship"]}
+    }
+  }
+}

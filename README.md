@@ -30,10 +30,23 @@ Start from an installed Arch system with a regular user and sudo access. Preview
 git clone --recurse-submodules https://github.com/Rymond044/dotfiles.git ~/dotfiles
 cd ~/dotfiles
 ./dot plan
-./bootstrap.sh
+./bootstrap.sh --desktop
 ```
 
 The [installation guide](docs/INSTALL.md) covers selection flags, first-login setup and recovery. The [package catalog](packages/scopes.json) defines what belongs to each installation scope.
+
+For standalone Kitty, Neovim/LazyVim and Zsh on Debian/Ubuntu, Arch, Fedora or openSUSE,
+use Python 3.11+ and select only the components you need:
+
+```sh
+./dot install kitty nvim zsh --plan
+./dot install kitty nvim zsh
+```
+
+Standalone installs use static themes and back up conflicting configs. They preserve local
+environment files and do not install the desktop or hardware settings. Running `./dot install`
+without arguments opens the mode selector. Distribution support and validation limits are
+documented in the installation guide.
 
 ## Repository map
 

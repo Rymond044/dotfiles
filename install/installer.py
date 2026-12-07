@@ -819,6 +819,8 @@ def check_configs(packages=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Install the desktop and selected optional applications.')
+    parser.add_argument('components', nargs='*', help='Independent components: kitty nvim zsh')
+    parser.add_argument('--desktop', action='store_true', help='Install the full Arch desktop')
     parser.add_argument('--plan', action='store_true', help='Print JSON plan without changes; unspecified selections are empty')
     parser.add_argument('--user', help='Comma-separated optional package IDs, or none')
     parser.add_argument('--hardware', help='Comma-separated hardware IDs, or none')
@@ -850,6 +852,33 @@ def main(argv=None):
     if args.check:
         check_configs(csv_ids(args.config_packages) if args.config_packages is not None else None)
         return
+    if args.components and (args.desktop or args.user is not None or args.hardware is not None or args.features is not None or args.packages_only):
+        parser.error('Component selection cannot be mixed with desktop scope options.')
+    desktop_options = args.desktop or args.user is not None or args.hardware is not None or args.features is not None or args.packages_only
+    if not args.components and not desktop_options and not args.plan:
+        if not sys.stdin.isatty():
+            raise RuntimeError('Select components explicitly or use --desktop; --plan previews the desktop without changes.')
+        mode = input('Installation mode: 1) Selected components  2) Full Arch desktop  [1]: ').strip() or '1'
+        if mode == '1':
+            from components import catalog as component_catalog
+            args.components = choose('Select independent components', [(key, item['label']) for key, item in component_catalog()['components'].items()])
+            if not args.components:
+                print('No components selected.')
+                return
+        elif mode != '2':
+            raise ValueError('Unknown installation mode.')
+    if args.components:
+        from components import ComponentInstaller, make_plan as component_plan
+        plan = component_plan(args.components)
+        if args.plan:
+            print(json.dumps(plan, indent=2))
+            return
+        print(json.dumps(plan, indent=2))
+        if confirm('Install these components? Existing conflicting configs will be backed up. No environment files or desktop services will be installed.'):
+            ComponentInstaller(plan).apply()
+        return
+    if not Path('/etc/arch-release').exists() and not args.plan:
+        raise RuntimeError('Full desktop installation requires Arch Linux. Select components instead: ./dot install kitty nvim zsh')
     data = catalog()
     selections = []
     for key, supplied in [('user', args.user), ('hardware', args.hardware), ('features', args.features)]:

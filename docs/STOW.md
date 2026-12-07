@@ -168,12 +168,20 @@ GRUB/initramfs дополняются с сохранением текущих �
 
 ## Новая машина
 
-Интерактивная установка с разделением system/user/hardware:
+Для отдельных компонентов доступна автономная установка; полный рабочий стол Arch
+выбирается отдельно. Требуется Python 3.11+:
 
 ```sh
 git clone --recurse-submodules https://github.com/Rymond044/dotfiles.git ~/dotfiles
-~/dotfiles/bootstrap.sh
+~/dotfiles/dot install kitty nvim zsh --plan
+~/dotfiles/dot install kitty nvim zsh
+# Полное окружение Arch с разделением system/user/hardware:
+~/dotfiles/bootstrap.sh --desktop
 ```
+
+Автономная установка компонентов создаёт копии конфигов со статической темой;
+для их обновления нужно повторить установку. `dot link` по-прежнему создаёт ссылки
+на исходные конфиги рабочего стола, а `dot check` проверяет именно ссылки.
 
 User-программы выбираются чекбоксами. По умолчанию отмечены Telegram, Discord, KeePassXC
 и qBittorrent. Аппаратные опции выбираются отдельно. Невыбранные приложения не удаляются.

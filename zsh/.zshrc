@@ -8,11 +8,13 @@
 # Path to your Oh My Zsh installation.
 export ZSH="$HOME/.oh-my-zsh"
 export EDITOR="nvim"
+# BEGIN_DESKTOP_ONLY
 if [[ -z $DISPLAY && $(tty) == /dev/tty1 ]]; then
     if uwsm check may-start; then
         exec uwsm start hyprland.desktop
     fi
 fi
+# END_DESKTOP_ONLY
 
 
 # Set name of the theme to load --- if set to "random", it will
@@ -122,8 +124,10 @@ fi
 # alias ohmyzsh="mate ~/.oh-my-zsh"
 alias ls='eza'
 alias rm='trash-put'
+# BEGIN_DESKTOP_ONLY
 alias clean='sudo pacman -Rns $(pacman -Qtdq); yay -Scc'
 alias core='docker compose -f deploy/compose.yaml exec -T core gungnir-core'
+# END_DESKTOP_ONLY
 alias dc='docker compose -f deploy/compose.yaml'
 PATH="$HOME/.local/bin:${PATH}"
 export PATH
@@ -132,7 +136,9 @@ bindkey -v
 # Без писка на Tab при неоднозначном/пустом автодополнении
 unsetopt BEEP
 
+# BEGIN_DESKTOP_ONLY
 # NPM global bin (added by Qwen Code installer)
 export PATH="$HOME/.npm-global/bin:$PATH"
+# END_DESKTOP_ONLY
 
 eval "$(starship init zsh)"
