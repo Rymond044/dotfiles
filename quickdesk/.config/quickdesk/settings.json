@@ -25,26 +25,7 @@
     ]
   },
   "layouts": {
-    "0x83AD": [
-      {
-        "type": "calendar",
-        "monitor": "0x83AD",
-        "anchor": "top-right",
-        "x": -0.0167,
-        "y": 0.0774,
-        "scale": 0.89,
-        "style": "card"
-      },
-      {
-        "type": "weather",
-        "monitor": "0x83AD",
-        "anchor": "bottom-right",
-        "x": -0.0167,
-        "y": -0.0267,
-        "scale": 1,
-        "days": 7
-      }
-    ],
+    "0x83AD": [],
     "0x83AD + LG FHD + Mi Monitor": []
   }
 }

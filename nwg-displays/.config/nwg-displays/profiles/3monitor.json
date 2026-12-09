@@ -16,6 +16,13 @@
       "custom_mode": false,
       "mirror": "",
       "ten_bit": false,
+      "color_mode": "",
+      "sdr_brightness": 1.0,
+      "sdr_saturation": 1.0,
+      "primary": false,
+      "hdr_min_lum": 0.0,
+      "hdr_max_lum": 0.0,
+      "hdr_max_avg_lum": 0.0,
       "active": true
     },
     {
@@ -34,6 +41,13 @@
       "custom_mode": false,
       "mirror": "",
       "ten_bit": false,
+      "color_mode": "",
+      "sdr_brightness": 1.0,
+      "sdr_saturation": 1.0,
+      "primary": false,
+      "hdr_min_lum": 0.0,
+      "hdr_max_lum": 0.0,
+      "hdr_max_avg_lum": 0.0,
       "active": true
     },
     {
@@ -52,6 +66,13 @@
       "custom_mode": false,
       "mirror": "",
       "ten_bit": false,
+      "color_mode": "",
+      "sdr_brightness": 1.0,
+      "sdr_saturation": 1.0,
+      "primary": false,
+      "hdr_min_lum": 0.0,
+      "hdr_max_lum": 0.0,
+      "hdr_max_avg_lum": 0.0,
       "active": true
     }
   ],

@@ -21,15 +21,15 @@ local screenshot = "grim /tmp/temp_screenshot.png && eog /tmp/temp_screenshot.pn
 
 -- Во время первой сборки плагинов сессия остаётся работоспособной.
 local function plugin_action(name, method, ...)
-    local args = { ... }
-    return function()
-        local plugin = hl.plugin[name]
-        if plugin and plugin[method] then
-            plugin[method](table.unpack(args))
-        else
-            hl.exec_cmd("notify-send 'Desktop setup' 'Plugins are not ready yet. Check dotfiles-first-login.service.'")
-        end
-    end
+	local args = { ... }
+	return function()
+		local plugin = hl.plugin[name]
+		if plugin and plugin[method] then
+			plugin[method](table.unpack(args))
+		else
+			hl.exec_cmd("notify-send 'Desktop setup' 'Plugins are not ready yet. Check dotfiles-first-login.service.'")
+		end
+	end
 end
 
 local mainMod = "SUPER" -- Sets "Windows" key as main modifier
