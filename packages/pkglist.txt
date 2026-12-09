@@ -108,6 +108,7 @@ unzip
 upower
 util-linux
 uwsm
+wireless-regdb
 wiremix
 wireplumber
 wl-clipboard
