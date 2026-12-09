@@ -20,6 +20,18 @@ spec.loader.exec_module(m)
 
 
 class PlanTests(unittest.TestCase):
+    def test_scoped_services_stay_with_selected_components(self):
+        base = m.make_plan()
+        selected = m.make_plan(['docker', 'virt-manager', 'windscribe'], ['msi', 'btrfs'])
+        self.assertTrue({'docker.socket', 'libvirtd.socket', 'windscribe-helper.service',
+                         'lm_sensors.service', 'snapper-timeline.timer'} <= set(selected['units_system']))
+        self.assertIn('lm_sensors', selected['repo'])
+        self.assertNotIn('lm_sensors.service', base['units_system'])
+        self.assertNotIn('windscribe-helper.service', base['units_system'])
+        self.assertNotIn('docker.service', selected['units_system'])
+        self.assertNotIn('libvirtd.service', selected['units_system'])
+        self.assertNotIn('gungnir-agent.service', selected['units_system'])
+
     def test_base_has_no_optional_or_msi_dependencies(self):
         plan = m.make_plan()
         packages = set(plan['repo'] + plan['aur'])
@@ -100,6 +112,34 @@ class PlanTests(unittest.TestCase):
         d = m.catalog()['system']
         for field, name in [('repo', 'pkglist.txt'), ('aur', 'aurlist.txt'), ('units_system', 'units-system.txt'), ('units_user', 'units-user.txt')]:
             self.assertEqual((ROOT / 'packages' / name).read_text().split(), d[field])
+
+
+class UnitAuditTests(unittest.TestCase):
+    def test_distinguishes_scoped_external_and_unknown_units(self):
+        services = ('docker.socket', 'libvirtd.socket', 'windscribe-helper.service',
+                    'lm_sensors.service', 'nvme-apst.service', 'snapper-timeline.timer',
+                    'gungnir-agent.service', 'unexpected.service')
+        system = subprocess.CompletedProcess([], 0, stdout='\n'.join(f'{u} enabled' for u in services))
+        user = subprocess.CompletedProcess([], 0, stdout='ec-sync.service enabled\n')
+        output = io.StringIO()
+        with patch.object(m, 'run', side_effect=[system, user]), contextlib.redirect_stdout(output):
+            m.audit_units()
+        text = output.getvalue()
+        self.assertIn('= docker.socket: user:docker', text)
+        self.assertIn('= ec-sync.service: hardware:msi', text)
+        self.assertIn('= gungnir-agent.service: gungnIR deployment:', text)
+        self.assertIn('+ unexpected.service', text)
+        for unit in services[:-1]:
+            self.assertNotIn('+ ' + unit, text)
+        self.assertIn('- NetworkManager.service', text)
+
+    def test_dbus_failure_does_not_report_services_as_missing(self):
+        output = io.StringIO()
+        error = subprocess.CalledProcessError(1, ['systemctl', '--user'])
+        with patch.object(m, 'run', side_effect=[subprocess.CompletedProcess([], 0, stdout=''), error]), \
+                contextlib.redirect_stdout(output), self.assertRaises(subprocess.CalledProcessError):
+            m.audit_units()
+        self.assertNotIn('required by system', output.getvalue())
 
 
 class AurFailureTests(unittest.TestCase):

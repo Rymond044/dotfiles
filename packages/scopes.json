@@ -285,7 +285,10 @@
       "source": "repo",
       "default": false,
       "configs": [],
-      "reason_ru": "Разработка и инфраструктура"
+      "reason_ru": "Разработка и инфраструктура",
+      "units_system": [
+        "docker.socket"
+      ]
     },
     {
       "id": "docker-buildx",
@@ -1603,7 +1606,10 @@
       "source": "aur",
       "default": false,
       "configs": [],
-      "reason_ru": "VPN, сеть и загрузки"
+      "reason_ru": "VPN, сеть и загрузки",
+      "units_system": [
+        "windscribe-helper.service"
+      ]
     },
     {
       "id": "wireguard-tools",
@@ -2102,7 +2108,12 @@
       "source": "repo",
       "default": false,
       "configs": [],
-      "reason_ru": "Виртуализация и устройства"
+      "reason_ru": "Виртуализация и устройства",
+      "units_system": [
+        "libvirtd.socket",
+        "libvirtd-ro.socket",
+        "libvirtd-admin.socket"
+      ]
     },
     {
       "id": "miraclecast-git",
@@ -2174,7 +2185,12 @@
       "source": "repo",
       "default": false,
       "configs": [],
-      "reason_ru": "Виртуализация и устройства"
+      "reason_ru": "Виртуализация и устройства",
+      "units_system": [
+        "libvirtd.socket",
+        "libvirtd-ro.socket",
+        "libvirtd-admin.socket"
+      ]
     },
     {
       "id": "virtualbox",
@@ -2215,14 +2231,16 @@
         "sof-firmware",
         "linux-headers",
         "dkms",
-        "iw"
+        "iw",
+        "lm_sensors"
       ],
       "aur": [
         "msi-ec-git",
         "mcontrolcenter-bin"
       ],
       "units_system": [
-        "nvme-apst.service"
+        "nvme-apst.service",
+        "lm_sensors.service"
       ],
       "units_user": [
         "ec-sync.service"
@@ -2335,5 +2353,12 @@
     "xboxdrv": "Legacy userspace alternative; Xbox hardware option uses xpadneo-dkms.",
     "yay-debug": "Debug symbols are not an application requirement.",
     "auto-cpufreq": "Alternative power manager; the base uses power-profiles-daemon."
+  },
+  "external_units": {
+    "system": {
+      "gungnir-agent.service": "gungnIR deployment: host signal collection; binaries and /etc/gungnir are managed by the diploma project.",
+      "gungnir-actuator.service": "gungnIR deployment: confirmed actuator; binaries and /etc/gungnir are managed by the diploma project."
+    },
+    "user": {}
   }
 }

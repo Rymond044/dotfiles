@@ -180,15 +180,7 @@ cmd_units_save() {
 }
 
 cmd_units_diff() {
-  local s f state
-  for s in system user; do
-    f="$DOT/packages/units-$s.txt"
-    state=$(units_state "$s") || return 1
-    say "[$s] в списке, но не включено:"
-    comm -23 <(sort -u "$f") <(printf '%s\n' "$state" | sed '/^$/d' | sort -u) | sed 's/^/  - /'
-    say "[$s] включено, но нет в списке:"
-    comm -13 <(sort -u "$f") <(printf '%s\n' "$state" | sed '/^$/d' | grep -Evf "$DOT/packages/units-ignore.txt" | sort -u) | sed 's/^/  + /'
-  done
+  python3 "$DOT/install/installer.py" --audit-units
 }
 
 cmd_units_enable() {

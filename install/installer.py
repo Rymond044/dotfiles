@@ -58,15 +58,13 @@ def make_plan(users=(), hardware=(), features=(), data=None):
     for item in [by_id[x] for x in users]:
         plan[item['source']].add(item['id'])
         plan['configs'].update(item.get('configs', []))
+        for key in ('units_system', 'units_user'):
+            plan[key].update(item.get(key, []))
     for item in [data['hardware'][x] for x in hardware] + [data['features'][x] for x in features]:
         for key in ('repo', 'aur', 'units_system', 'units_user'):
             plan[key].update(item.get(key, []))
     if 'msi' not in hardware:
         plan['configs'].discard('nwg-displays')
-    if 'docker' in users:
-        plan['units_system'].add('docker.socket')
-    if 'libvirt' in users or 'virt-manager' in users:
-        plan['units_system'].update(['libvirtd.socket', 'libvirtd-ro.socket', 'libvirtd-admin.socket'])
     plan = {k: sorted(v) for k, v in plan.items()}
     plan.update(user=sorted(set(users)), hardware=sorted(set(hardware)), features=sorted(set(features)))
     plan['projects'] = json.loads((ROOT / 'install/projects.json').read_text())['apps']
@@ -788,6 +786,44 @@ def export_lists():
         (ROOT / 'packages' / name).write_text('\n'.join(data[field]) + '\n')
 
 
+def audit_units():
+    data = catalog()
+    owners = {'system': {}, 'user': {}}
+    scoped = [('system', data['system'])]
+    scoped.extend((f'user:{item["id"]}', item) for item in data['user'])
+    for group in ('hardware', 'features'):
+        scoped.extend((f'{group}:{name}', item) for name, item in data[group].items())
+    for label, item in scoped:
+        for scope in owners:
+            for unit in item.get(f'units_{scope}', []):
+                owners[scope].setdefault(unit, []).append(label)
+    patterns = [re.compile(line) for line in (ROOT / 'packages/units-ignore.txt').read_text().splitlines()
+                if line and not line.startswith('#')]
+    # Сначала прочитать оба scope: сбой D-Bus не должен выглядеть как отсутствие служб.
+    states = {}
+    for scope in owners:
+        args = ['systemctl'] + (['--user'] if scope == 'user' else [])
+        result = run(args + ['list-unit-files', '--state=enabled', '--no-legend', '--no-pager'], capture=True)
+        states[scope] = {line.split()[0] for line in result.stdout.splitlines() if line.strip()}
+    for scope, known in owners.items():
+        enabled = states[scope]
+        print(f'[{scope}] required by system, but not enabled:')
+        for unit in sorted(set(data['system'].get(f'units_{scope}', [])) - enabled):
+            print(f'  - {unit}')
+        print(f'[{scope}] enabled scoped units:')
+        for unit in sorted(enabled & known.keys()):
+            if 'system' not in known[unit]:
+                print(f'  = {unit}: {", ".join(known[unit])}')
+        external = data.get('external_units', {}).get(scope, {})
+        print(f'[{scope}] external units (not installed or enabled by dotfiles):')
+        for unit in sorted(enabled & external.keys()):
+            print(f'  = {unit}: {external[unit]}')
+        print(f'[{scope}] enabled, but unclassified:')
+        for unit in sorted(enabled - known.keys() - external.keys()):
+            if not any(pattern.search(unit) for pattern in patterns):
+                print(f'  + {unit}')
+
+
 def check_configs(packages=None):
     home = Path.home()
     plan = make_plan(hardware=['msi'] if (home / '.config/dotfiles/hardware/msi').exists() else [])
@@ -827,6 +863,7 @@ def main(argv=None):
     parser.add_argument('--features', help='Comma-separated feature IDs (ai-tags), or none')
     parser.add_argument('--packages-only', action='store_true')
     parser.add_argument('--audit', action='store_true')
+    parser.add_argument('--audit-units', action='store_true', help='Audit enabled units against all scopes and external owners')
     parser.add_argument('--export', action='store_true', help='Regenerate system lists from the scope catalog')
     parser.add_argument('--check', action='store_true', help='Check required config links, excluding generated/local files')
     parser.add_argument('--stow-ignore', action='store_true', help=argparse.SUPPRESS)
@@ -845,6 +882,9 @@ def main(argv=None):
         return
     if args.audit:
         audit()
+        return
+    if args.audit_units:
+        audit_units()
         return
     if args.export:
         export_lists()
