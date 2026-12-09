@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Локальная сборка с индикаторами биометрии; системный пакет — источник зависимостей.
+set -euo pipefail
+
+repo=${DOTFILES_DIR:-"$HOME/dotfiles"}
+source_dir="$HOME/Apps/hyprlock"
+patch_file="$repo/docs/patches/hyprlock-fingerprint-ui.patch"
+log_dir="${XDG_CACHE_HOME:-$HOME/.cache}/hyprlock/build"
+mkdir -p "$log_dir"
+
+if [[ ! -d "$source_dir/.git" ]]; then
+    git clone --quiet --depth 1 --branch v0.9.7 https://github.com/hyprwm/hyprlock.git "$source_dir"
+fi
+if ! git -C "$source_dir" apply --reverse --check "$patch_file" 2>/dev/null; then
+    git -C "$source_dir" apply --check "$patch_file"
+    git -C "$source_dir" apply "$patch_file"
+fi
+
+if ! c++ -std=c++23 -Wall -Wextra "$source_dir/tests/fingerprint-feedback.cpp" -o "$log_dir/feedback-test" >"$log_dir/test.log" 2>&1; then
+    tail -n 30 "$log_dir/test.log"
+    exit 1
+fi
+"$log_dir/feedback-test"
+if ! c++ -std=c++23 -Wall -Wextra "$source_dir/tests/face-process.cpp" -o "$log_dir/face-process-test" >"$log_dir/face-test.log" 2>&1; then
+    tail -n 30 "$log_dir/face-test.log"
+    exit 1
+fi
+"$log_dir/face-process-test"
+if ! python "$source_dir/tests/lock-face.py" "$repo/binc/.config/binc/lock-face" >"$log_dir/face-policy-test.log" 2>&1; then
+    tail -n 40 "$log_dir/face-policy-test.log"
+    exit 1
+fi
+if ! python "$source_dir/tests/biometric-config.py" "$repo/binc/.config/binc/lock" >"$log_dir/biometric-config-test.log" 2>&1; then
+    tail -n 40 "$log_dir/biometric-config-test.log"
+    exit 1
+fi
+if ! cmake -S "$source_dir" -B "$source_dir/build" -G Ninja -DCMAKE_BUILD_TYPE=Release >"$log_dir/configure.log" 2>&1; then
+    tail -n 30 "$log_dir/configure.log"
+    exit 1
+fi
+if ! python "$source_dir/tests/pam-cancel.py" >"$log_dir/pam-test.log" 2>&1; then
+    tail -n 40 "$log_dir/pam-test.log"
+    exit 1
+fi
+if ! cmake --build "$source_dir/build" --parallel 2 >"$log_dir/build.log" 2>&1; then
+    tail -n 50 "$log_dir/build.log"
+    exit 1
+fi
+mkdir -p "$HOME/.local/libexec"
+# Публикуем только успешно собранный бинарник, атомарно.
+install -m 755 "$source_dir/build/hyprlock" "$HOME/.local/libexec/hyprlock-fingerprint.new"
+mv "$HOME/.local/libexec/hyprlock-fingerprint.new" "$HOME/.local/libexec/hyprlock-fingerprint"
+printf 'Built ~/.local/libexec/hyprlock-fingerprint\n'

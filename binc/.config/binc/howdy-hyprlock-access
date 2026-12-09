@@ -1,0 +1,69 @@
+#!/usr/bin/python3
+"""Точечный доступ к Howdy: по умолчанию показать команды, --apply — применить ACL."""
+
+import argparse
+import os
+from pathlib import Path
+import pwd
+import shlex
+import subprocess
+import sys
+
+ROOT = Path("/usr/lib/security/howdy")
+BACKUP = ROOT / ".hyprlock-access-backup.acl"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Grant one desktop user read access to Howdy and their own face model")
+    parser.add_argument("--user", required=True)
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    account = pwd.getpwnam(args.user)
+    if account.pw_uid == 0:
+        parser.error("A non-root desktop user is required")
+    directories = [ROOT, ROOT / "recorders", ROOT / "dlib-data"]
+    files = [ROOT / name for name in (
+        "compare.py", "snapshot.py", "config.ini", "recorders/__init__.py",
+        "recorders/video_capture.py", "recorders/v4l2.py", "recorders/ffmpeg_reader.py",
+        "recorders/pyv4l2_reader.py", "dlib-data/shape_predictor_5_face_landmarks.dat",
+        "dlib-data/dlib_face_recognition_resnet_model_v1.dat", "dlib-data/mmod_human_face_detector.dat",
+        f"models/{account.pw_name}.dat",
+    )]
+    grants = [(path, "rx") for path in directories] + [(ROOT / "models", "x")] + [(path, "r") for path in files]
+    commands = [["/usr/bin/setfacl", "-m", f"u:{account.pw_uid}:{access}", str(path)] for path, access in grants]
+    if not args.apply:
+        print("# Read and traverse access only; no PAM or configuration changes")
+        for command in commands:
+            print(shlex.join(command))
+        print(f"# Rollback: sudo setfacl --restore={BACKUP}")
+        return 0
+    if os.geteuid() != 0:
+        parser.error("--apply requires sudo")
+    # До изменений проверяем весь набор; не даём доступ к моделям других пользователей.
+    for path, _ in grants:
+        if path.is_symlink() or path.stat().st_uid != 0:
+            raise RuntimeError(f"Expected a root-owned regular path: {path}")
+    if not BACKUP.exists():
+        previous = subprocess.run(["/usr/bin/getfacl", "-p", *[str(p) for p, _ in grants]], check=True, capture_output=True)
+        fd = os.open(BACKUP, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(previous.stdout)
+    if BACKUP.is_symlink() or BACKUP.stat().st_uid != 0:
+        raise RuntimeError("Unsafe ACL backup path")
+    try:
+        for command in commands:
+            subprocess.run(command, check=True)
+    except subprocess.CalledProcessError:
+        subprocess.run(["/usr/bin/setfacl", f"--restore={BACKUP}"], check=True)
+        raise
+    print(f"Granted read access to {account.pw_name}; other users' models remain private.")
+    print(f"Rollback: sudo setfacl --restore={BACKUP}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"Access setup failed: {error}", file=sys.stderr)
+        sys.exit(1)

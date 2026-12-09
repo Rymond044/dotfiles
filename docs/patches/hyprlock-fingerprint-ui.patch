@@ -1,0 +1,1306 @@
+diff --git a/src/auth/Auth.cpp b/src/auth/Auth.cpp
+index f725965..eff8104 100644
+--- a/src/auth/Auth.cpp
++++ b/src/auth/Auth.cpp
+@@ -1,6 +1,7 @@
+ #include "Auth.hpp"
+ #include "Pam.hpp"
+ #include "Fingerprint.hpp"
++#include "Face.hpp"
+ #include "../config/ConfigManager.hpp"
+ #include "../core/hyprlock.hpp"
+ #include "src/helpers/Log.hpp"
+@@ -15,6 +16,8 @@ CAuth::CAuth() {
+     static const auto ENABLEFINGERPRINT = g_pConfigManager->getValue<Hyprlang::INT>("auth:fingerprint:enabled");
+     if (*ENABLEFINGERPRINT)
+         m_vImpls.emplace_back(makeShared<CFingerprint>());
++    if (*g_pConfigManager->getValue<Hyprlang::INT>("auth:face:enabled"))
++        m_vImpls.emplace_back(makeShared<CFace>());
+ 
+     RASSERT(!m_vImpls.empty(), "At least one authentication method must be enabled!");
+ }
+@@ -33,6 +36,13 @@ void CAuth::submitInput(const std::string& input) {
+     g_pHyprlock->clearPasswordBuffer();
+ }
+ 
++void CAuth::retryFace() {
++    for (const auto& impl : m_vImpls) {
++        if (impl->getImplType() == AUTH_IMPL_FACE)
++            static_cast<CFace*>(impl.get())->retry();
++    }
++}
++
+ bool CAuth::checkWaiting() {
+     return std::ranges::any_of(m_vImpls, [](const auto& i) { return i->checkWaiting(); });
+ }
+@@ -61,6 +71,14 @@ size_t CAuth::getFailedAttempts() {
+     return m_sCurrentFail.failedAttempts;
+ }
+ 
++std::optional<std::string> CAuth::getFingerprintIndicator(bool status) {
++    for (const auto& impl : m_vImpls) {
++        if (impl->getImplType() == AUTH_IMPL_FINGERPRINT)
++            return static_cast<CFingerprint*>(impl.get())->getIndicator(status);
++    }
++    return std::nullopt;
++}
++
+ void CAuth::terminate() {
+     for (const auto& i : m_vImpls) {
+         i->terminate();
+diff --git a/src/auth/Auth.hpp b/src/auth/Auth.hpp
+index 16c2be0..8c399b9 100644
+--- a/src/auth/Auth.hpp
++++ b/src/auth/Auth.hpp
+@@ -9,6 +9,7 @@
+ enum eAuthImplementations {
+     AUTH_IMPL_PAM         = 0,
+     AUTH_IMPL_FINGERPRINT = 1,
++    AUTH_IMPL_FACE = 2,
+ };
+ 
+ class IAuthImplementation {
+@@ -33,12 +34,14 @@ class CAuth {
+     void                       start();
+ 
+     void                       submitInput(const std::string& input);
++    void                       retryFace();
+     bool                       checkWaiting();
+ 
+     const std::string&         getCurrentFailText();
+ 
+     std::optional<std::string> getFailText(eAuthImplementations implType);
+     std::optional<std::string> getPrompt(eAuthImplementations implType);
++    std::optional<std::string> getFingerprintIndicator(bool status);
+     size_t                     getFailedAttempts();
+ 
+     void                       terminate();
+diff --git a/src/auth/Fingerprint.cpp b/src/auth/Fingerprint.cpp
+index 9e26dad..54b4dc7 100644
+--- a/src/auth/Fingerprint.cpp
++++ b/src/auth/Fingerprint.cpp
+@@ -63,6 +63,7 @@ static std::map<std::string, MatchResult> s_mapStringToTestType = {{"verify-no-m
+                                                                    {"verify-unknown-error", MATCH_UNKNOWN_ERROR}};
+ 
+ CFingerprint::CFingerprint() {
++    m_indicator = *g_pConfigManager->getValue<Hyprlang::INT>("auth:fingerprint:indicator");
+     static const auto FINGERPRINTREADY   = g_pConfigManager->getValue<Hyprlang::STRING>("auth:fingerprint:ready_message");
+     m_sFingerprintReady                  = *FINGERPRINTREADY;
+     static const auto FINGERPRINTPRESENT = g_pConfigManager->getValue<Hyprlang::STRING>("auth:fingerprint:present_message");
+@@ -115,6 +116,8 @@ std::optional<std::string> CFingerprint::getLastFailText() {
+ }
+ 
+ std::optional<std::string> CFingerprint::getLastPrompt() {
++    if (m_indicator)
++        return m_feedback.markup();
+     if (!m_sPrompt.empty())
+         return std::optional(m_sPrompt);
+     return std::nullopt;
+@@ -124,6 +127,12 @@ bool CFingerprint::checkWaiting() {
+     return false;
+ }
+ 
++std::optional<std::string> CFingerprint::getIndicator(bool status) {
++    if (!m_indicator)
++        return std::nullopt;
++    return status ? m_feedback.statusMarkup() : m_feedback.iconMarkup();
++}
++
+ void CFingerprint::terminate() {
+     if (!m_sDBUSState.abort)
+         releaseDevice();
+@@ -164,6 +173,7 @@ bool CFingerprint::createDeviceProxy() {
+                 bool       isPresent      = presentVariant.get<bool>();
+                 if (!isPresent)
+                     return;
++                m_feedback.touch();
+                 m_sPrompt = m_sFingerprintPresent;
+                 g_pHyprlock->enqueueForceUpdateTimers();
+             } catch (std::out_of_range& e) {}
+@@ -172,6 +182,17 @@ bool CFingerprint::createDeviceProxy() {
+     return true;
+ }
+ 
++void CFingerprint::feedbackFailure() {
++    if (!m_indicator)
++        return;
++    m_feedback.fail();
++    g_pHyprlock->enqueueForceUpdateTimers();
++    g_pHyprlock->addTimer(std::chrono::seconds(3), [this](auto, auto) {
++        if (m_feedback.expire())
++            g_pHyprlock->enqueueForceUpdateTimers();
++    }, nullptr);
++}
++
+ void CFingerprint::handleVerifyStatus(const std::string& result, bool done) {
+     Log::logger->log(Log::INFO, "fprint: handling status {}", result);
+     auto matchResult   = s_mapStringToTestType[result];
+@@ -202,7 +223,13 @@ void CFingerprint::handleVerifyStatus(const std::string& result, bool done) {
+         case MATCH_MATCHED:
+             stopVerify();
+             authenticated = true;
+-            g_pAuth->enqueueUnlock();
++            if (m_indicator) {
++                m_feedback.success();
++                g_pHyprlock->enqueueForceUpdateTimers();
++                // Give the success frame time to reach the output before fading out.
++                g_pHyprlock->addTimer(std::chrono::milliseconds(200), [](auto, auto) { g_pAuth->enqueueUnlock(); }, nullptr);
++            } else
++                g_pAuth->enqueueUnlock();
+             break;
+         case MATCH_RETRY:
+             retry     = true;
+@@ -226,8 +253,11 @@ void CFingerprint::handleVerifyStatus(const std::string& result, bool done) {
+             break;
+     }
+ 
++    if (!authenticated)
++        feedbackFailure();
++
+     if (!authenticated && !retry)
+-        g_pAuth->enqueueFail(m_sFailureReason, AUTH_IMPL_FINGERPRINT);
++        g_pAuth->enqueueFail(m_indicator ? "" : m_sFailureReason, AUTH_IMPL_FINGERPRINT);
+     else if (retry)
+         g_pHyprlock->enqueueForceUpdateTimers();
+ 
+@@ -248,6 +278,8 @@ void CFingerprint::claimDevice() {
+ }
+ 
+ void CFingerprint::startVerify(bool isRetry) {
++    if (!isRetry)
++        m_feedback.ready();
+     m_sDBUSState.verifying = true;
+     if (!m_sDBUSState.device) {
+         if (!createDeviceProxy())
+diff --git a/src/auth/Fingerprint.hpp b/src/auth/Fingerprint.hpp
+index e6fd94c..9d1e98d 100644
+--- a/src/auth/Fingerprint.hpp
++++ b/src/auth/Fingerprint.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "Auth.hpp"
++#include "FingerprintFeedback.hpp"
+ 
+ #include <memory>
+ #include <optional>
+@@ -20,6 +21,7 @@ class CFingerprint : public IAuthImplementation {
+     virtual bool                       checkWaiting();
+     virtual std::optional<std::string> getLastFailText();
+     virtual std::optional<std::string> getLastPrompt();
++    std::optional<std::string>         getIndicator(bool status);
+     virtual void                       terminate();
+ 
+   private:
+@@ -35,6 +37,10 @@ class CFingerprint : public IAuthImplementation {
+ 
+     std::string m_sFingerprintReady;
+     std::string m_sFingerprintPresent;
++    bool        m_indicator = false;
++    CFingerprintFeedback m_feedback;
++
++    void        feedbackFailure();
+ 
+     std::string m_sPrompt{""};
+     std::string m_sFailureReason{""};
+diff --git a/src/auth/Pam.cpp b/src/auth/Pam.cpp
+index 9cd16c9..19968e5 100644
+--- a/src/auth/Pam.cpp
++++ b/src/auth/Pam.cpp
+@@ -36,6 +36,7 @@ int conv(int num_msg, const struct pam_message** msg, struct pam_response** resp
+         switch (msg[i]->msg_style) {
+             case PAM_PROMPT_ECHO_OFF:
+             case PAM_PROMPT_ECHO_ON: {
++                const bool PREFETCHED = CONVERSATIONSTATE->prefetchedInput;
+                 const auto PROMPT        = std::string(msg[i]->msg);
+                 const auto PROMPTCHANGED = PROMPT != CONVERSATIONSTATE->prompt;
+                 Log::logger->log(Log::INFO, "PAMPROMPT: {}", PROMPT);
+@@ -46,11 +47,14 @@ int conv(int num_msg, const struct pam_message** msg, struct pam_response** resp
+                     CONVERSATIONSTATE->prompt = PROMPT;
+                     g_pHyprlock->enqueueForceUpdateTimers();
+ 
+-                    CONVERSATIONSTATE->waitForInput();
++                    if (PREFETCHED)
++                        CONVERSATIONSTATE->prefetchedInput = false;
++                    else
++                        CONVERSATIONSTATE->waitForInput();
+                 }
+ 
+                 // Needed for unlocks via SIGUSR1
+-                if (CONVERSATIONSTATE->terminateRequested || g_pHyprlock->isFadingOutOrTerminating())
++                if (!PREFETCHED && (CONVERSATIONSTATE->terminateRequested || g_pHyprlock->isFadingOutOrTerminating()))
+                     return abortConversation();
+ 
+                 pamReply[i].resp = strdup(CONVERSATIONSTATE->input.c_str());
+@@ -95,14 +99,18 @@ CPam::~CPam() {
+ }
+ 
+ void CPam::init() {
++    resetConversation();
+     m_thread = std::thread([this]() {
+         while (true) {
+-            resetConversation();
++            // Не начинаем PAM, пока пользователь не отправил пароль: отменённый
++            // диалог при биометрической разблокировке иначе попадает в pam_faillock.
++            waitForInput();
+ 
+             // For grace or SIGUSR1 unlocks
+             if (m_sConversationState.terminateRequested || g_pHyprlock->isFadingOutOrTerminating())
+                 return;
+ 
++            m_sConversationState.prefetchedInput = true;
+             const auto AUTHENTICATED = auth();
+ 
+             // For SIGUSR1 unlocks
+@@ -115,6 +123,7 @@ void CPam::init() {
+                 g_pAuth->enqueueUnlock();
+                 return;
+             }
++            resetConversation();
+         }
+     });
+ }
+@@ -161,18 +170,22 @@ void CPam::waitForInput() {
+     m_sConversationState.waitingForPamAuth = false;
+     m_sConversationState.inputRequested    = true;
+     m_sConversationState.inputSubmittedCondition.wait(
+-        lk, [this] { return !m_sConversationState.inputRequested || m_sConversationState.terminateRequested || g_pHyprlock->isFadingOutOrTerminating(); });
++        lk, [this] { return m_sConversationState.inputReady || m_sConversationState.terminateRequested || g_pHyprlock->isFadingOutOrTerminating(); });
++    m_sConversationState.inputRequested = false;
++    m_sConversationState.inputReady = false;
++    m_sConversationState.waitingForPamAuth = true;
+     m_bBlockInput = true;
+ }
+ 
+ void CPam::handleInput(const std::string& input) {
+     std::unique_lock<std::mutex> lk(m_sConversationState.inputMutex);
+ 
+-    if (!m_sConversationState.inputRequested)
+-        Log::logger->log(Log::ERR, "SubmitInput called, but the auth thread is not waiting for input!");
++    if (m_bBlockInput || m_sConversationState.inputReady || m_sConversationState.waitingForPamAuth || m_sConversationState.terminateRequested)
++        return;
+ 
+     m_sConversationState.input             = input;
+     m_sConversationState.inputRequested    = false;
++    m_sConversationState.inputReady        = true;
+     m_sConversationState.waitingForPamAuth = true;
+     m_sConversationState.inputSubmittedCondition.notify_all();
+ }
+@@ -201,9 +214,12 @@ void CPam::terminate() {
+ }
+ 
+ void CPam::resetConversation() {
++    std::lock_guard<std::mutex> lg(m_sConversationState.inputMutex);
+     m_sConversationState.input             = "";
+     m_sConversationState.waitingForPamAuth = false;
+     m_sConversationState.inputRequested    = false;
++    m_sConversationState.inputReady        = false;
++    m_sConversationState.prefetchedInput   = false;
+     m_sConversationState.failTextFromPam   = false;
+     m_bBlockInput                          = false;
+ }
+diff --git a/src/auth/Pam.hpp b/src/auth/Pam.hpp
+index 013031c..6bf37f3 100644
+--- a/src/auth/Pam.hpp
++++ b/src/auth/Pam.hpp
+@@ -20,8 +20,10 @@ class CPam : public IAuthImplementation {
+         std::mutex              inputMutex;
+         std::condition_variable inputSubmittedCondition;
+ 
+-        bool                    waitingForPamAuth  = false;
++        std::atomic_bool        waitingForPamAuth  = false;
+         bool                    inputRequested     = false;
++        bool                    inputReady         = false;
++        bool                    prefetchedInput    = false;
+         bool                    failTextFromPam    = false;
+         std::atomic_bool        terminateRequested = false;
+         std::function<void()>   waitForInput       = []() {};
+@@ -46,7 +48,7 @@ class CPam : public IAuthImplementation {
+     std::thread           m_thread;
+     SPamConversationState m_sConversationState;
+ 
+-    bool                  m_bBlockInput = false;
++    std::atomic_bool      m_bBlockInput = false;
+ 
+     std::string           m_sPamModule = "";
+     std::string           m_username   = "";
+diff --git a/src/config/ConfigManager.cpp b/src/config/ConfigManager.cpp
+index a7872f5..1a75886 100644
+--- a/src/config/ConfigManager.cpp
++++ b/src/config/ConfigManager.cpp
+@@ -251,7 +251,11 @@ void CConfigManager::init() {
+ 
+     m_config.addConfigValue("auth:pam:enabled", Hyprlang::INT{1});
+     m_config.addConfigValue("auth:pam:module", Hyprlang::STRING{"hyprlock"});
++    m_config.addConfigValue("auth:face:enabled", Hyprlang::INT{0});
++    m_config.addConfigValue("auth:face:helper", Hyprlang::STRING{""});
++    m_config.addConfigValue("auth:face:timeout_ms", Hyprlang::INT{15000});
+     m_config.addConfigValue("auth:fingerprint:enabled", Hyprlang::INT{0});
++    m_config.addConfigValue("auth:fingerprint:indicator", Hyprlang::INT{0});
+     m_config.addConfigValue("auth:fingerprint:ready_message", Hyprlang::STRING{"(Scan fingerprint to unlock)"});
+     m_config.addConfigValue("auth:fingerprint:present_message", Hyprlang::STRING{"Scanning fingerprint"});
+     m_config.addConfigValue("auth:fingerprint:retry_delay", Hyprlang::INT{250});
+diff --git a/src/core/hyprlock.cpp b/src/core/hyprlock.cpp
+index 8f7c500..366f9ba 100644
+--- a/src/core/hyprlock.cpp
++++ b/src/core/hyprlock.cpp
+@@ -81,7 +81,8 @@ CHyprlock::CHyprlock(std::string_view wlDisplay, const bool immediateRender, con
+     m_sCurrentDesktop         = SZCURRENTD;
+ 
+     static const auto ENABLEFINGERPRINT = g_pConfigManager->getValue<Hyprlang::INT>("auth:fingerprint:enabled");
+-    g_dbus                              = makeUnique<CDbus>(*ENABLEFINGERPRINT);
++    static const auto ENABLEFACE        = g_pConfigManager->getValue<Hyprlang::INT>("auth:face:enabled");
++    g_dbus                              = makeUnique<CDbus>(*ENABLEFINGERPRINT || *ENABLEFACE);
+ }
+ 
+ CHyprlock::~CHyprlock() {
+@@ -673,6 +674,7 @@ void CHyprlock::handleKeySym(xkb_keysym_t sym, bool composed) {
+         m_sPasswordState.passBuffer = "";
+     } else if (SYM == XKB_KEY_Return || SYM == XKB_KEY_KP_Enter) {
+         Log::logger->log(Log::INFO, "Authenticating");
++        g_pAuth->retryFace();
+ 
+         static const auto IGNOREEMPTY = g_pConfigManager->getValue<Hyprlang::INT>("general:ignore_empty_input");
+ 
+diff --git a/src/renderer/widgets/IWidget.cpp b/src/renderer/widgets/IWidget.cpp
+index 45a9c08..850279c 100644
+--- a/src/renderer/widgets/IWidget.cpp
++++ b/src/renderer/widgets/IWidget.cpp
+@@ -238,6 +238,17 @@ IWidget::SFormatResult IWidget::formatString(std::string in) {
+         result.allowForceUpdate = true;
+     }
+ 
++    if (in.contains("$FACEICON")) {
++        replaceInString(in, "$FACEICON", g_pAuth->getPrompt(AUTH_IMPL_FACE).value_or(""));
++        result.allowForceUpdate = true;
++    }
++    if (in.contains("$FACESHAKE")) {
++        replaceInString(in, "$FACESHAKE", "");
++        result.updateEveryMs = 33;
++        result.allowForceUpdate = true;
++        result.shake = true;
++    }
++
+     if (in.contains("$FPRINTFAIL")) {
+         const auto FPRINTFAIL = g_pAuth->getFailText(AUTH_IMPL_FINGERPRINT);
+         replaceInString(in, "$FPRINTFAIL", FPRINTFAIL.value_or(""));
+@@ -250,6 +261,21 @@ IWidget::SFormatResult IWidget::formatString(std::string in) {
+         result.allowForceUpdate = true;
+     }
+ 
++    if (in.contains("$FPRINTICON")) {
++        replaceInString(in, "$FPRINTICON", g_pAuth->getFingerprintIndicator(false).value_or(""));
++        result.allowForceUpdate = true;
++    }
++    if (in.contains("$FPRINTSTATUS")) {
++        replaceInString(in, "$FPRINTSTATUS", g_pAuth->getFingerprintIndicator(true).value_or(""));
++        result.allowForceUpdate = true;
++    }
++    if (in.contains("$FPRINTSPINNER")) {
++        replaceInString(in, "$FPRINTSPINNER", "");
++        result.updateEveryMs = 16;
++        result.allowForceUpdate = true;
++        result.spin = true;
++    }
++
+     if (in.starts_with("cmd[") && in.contains("]")) {
+         // this is a command
+         CVarList vars(in.substr(4, in.find_first_of(']') - 4), 0, ',', true);
+diff --git a/src/renderer/widgets/IWidget.hpp b/src/renderer/widgets/IWidget.hpp
+index 15df364..ee450f6 100644
+--- a/src/renderer/widgets/IWidget.hpp
++++ b/src/renderer/widgets/IWidget.hpp
+@@ -44,6 +44,8 @@ class IWidget {
+         bool        alwaysUpdate     = false;
+         bool        cmd              = false;
+         bool        allowForceUpdate = false;
++        bool        spin             = false;
++        bool        shake            = false;
+     };
+ 
+     static SFormatResult formatString(std::string in);
+diff --git a/src/renderer/widgets/Label.cpp b/src/renderer/widgets/Label.cpp
+index 1df4eb4..1544581 100644
+--- a/src/renderer/widgets/Label.cpp
++++ b/src/renderer/widgets/Label.cpp
+@@ -9,6 +9,8 @@
+ #include "src/defines.hpp"
+ #include <hyprlang.hpp>
+ #include <stdexcept>
++#include <chrono>
++#include <cmath>
+ 
+ CLabel::~CLabel() {
+     reset();
+@@ -34,11 +36,15 @@ void CLabel::onTimerUpdate() {
+     }
+ 
+     std::string oldFormatted = label.formatted;
++    const bool wasShaking = label.shake;
+ 
+     label = formatString(labelPreFormat);
+ 
+-    if (label.formatted == oldFormatted && !label.alwaysUpdate)
++    if (label.formatted == oldFormatted && !label.alwaysUpdate) {
++        if (label.spin || label.shake || wasShaking)
++            g_pHyprlock->renderOutput(outputStringPort);
+         return;
++    }
+ 
+     // request new
+     request.text      = label.formatted;
+@@ -143,10 +149,14 @@ bool CLabel::draw(const SRenderData& data) {
+     shadow.draw(data);
+ 
+     // calc pos
+-    pos = posFromHVAlign(viewport, asset->m_vSize, configPos, halign, valign, m_angle);
++    const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    const auto angle = m_angle + (label.spin ? std::fmod(now, 0.8) * (2.0 * M_PI / 0.8) : 0.0);
++    pos = posFromHVAlign(viewport, asset->m_vSize, configPos, halign, valign, angle);
++    if (label.shake)
++        pos.x += asset->m_vSize.y * 0.12 * std::sin(now * 2.0 * M_PI * 4.0);
+ 
+     CBox box = {pos.x, pos.y, asset->m_vSize.x, asset->m_vSize.y};
+-    box.rot  = m_angle;
++    box.rot  = angle;
+     g_pRenderer->renderTexture(box, *asset, data.opacity * m_alpha);
+ 
+     return false;
+diff --git a/src/auth/Face.cpp b/src/auth/Face.cpp
+new file mode 100644
+index 0000000..758495f
+--- /dev/null
++++ b/src/auth/Face.cpp
+@@ -0,0 +1,143 @@
++#include "Face.hpp"
++#include "../core/Dbus.hpp"
++#include "../core/hyprlock.hpp"
++#include "../config/ConfigManager.hpp"
++#include "../helpers/Log.hpp"
++#include <algorithm>
++
++static const auto FACE_LOGIN   = sdbus::ServiceName{"org.freedesktop.login1"};
++static const auto FACE_MANAGER = sdbus::InterfaceName{"org.freedesktop.login1.Manager"};
++
++void              CFace::init() {
++    if (!g_dbus->m_connection)
++        return;
++    try {
++        m_login = sdbus::createProxy(*g_dbus->m_connection, FACE_LOGIN, sdbus::ObjectPath{"/org/freedesktop/login1"});
++        m_login->uponSignal("PrepareForSleep").onInterface(FACE_MANAGER).call([this](bool sleeping) {
++            // Проверяем отправителя так же, как при работе со сканером отпечатка.
++            try {
++                const auto  message = g_dbus->m_connection->getCurrentlyProcessedMessage();
++                const auto  sender  = message.getSender();
++                auto        bus     = sdbus::createProxy(*g_dbus->m_connection, sdbus::ServiceName{"org.freedesktop.DBus"}, sdbus::ObjectPath{"/org/freedesktop/DBus"});
++                std::string owner;
++                bus->callMethod("GetNameOwner").onInterface("org.freedesktop.DBus").withArguments(FACE_LOGIN).storeResultsTo(owner);
++                if (!sender || owner != sender)
++                    return;
++            } catch (const sdbus::Error&) { return; }
++            m_sleeping = sleeping;
++            if (sleeping) {
++                stopScan();
++                m_state = State::READY;
++                update();
++            } else
++                startScan();
++        });
++        m_login->getPropertyAsync("PreparingForSleep").onInterface(FACE_MANAGER).uponReplyInvoke([this](std::optional<sdbus::Error> error, sdbus::Variant sleeping) {
++            if (error || m_stopped)
++                return;
++            m_sleeping = sleeping.get<bool>();
++            if (!m_sleeping)
++                startScan();
++        });
++    } catch (const sdbus::Error& e) { Log::logger->log(Log::WARN, "face: cannot watch sleep state: {}", e.what()); }
++}
++
++void CFace::update() {
++    g_pHyprlock->enqueueForceUpdateTimers();
++}
++
++void CFace::retry() {
++    if (!m_process.running() && m_state != State::SUCCESS)
++        startScan();
++}
++
++void CFace::startScan() {
++    if (m_stopped || m_sleeping || m_process.running() || g_pHyprlock->isFadingOutOrTerminating())
++        return;
++    if (m_timer) {
++        m_timer->cancel();
++        m_timer.reset();
++    }
++    const std::string helper  = *g_pConfigManager->getValue<Hyprlang::STRING>("auth:face:helper");
++    const auto        timeout = std::clamp<Hyprlang::INT>(*g_pConfigManager->getValue<Hyprlang::INT>("auth:face:timeout_ms"), 1000, 30000);
++    if (helper.empty() || !m_process.start({"/usr/bin/python3", "-I", helper, "--authenticate"}, std::chrono::milliseconds(timeout))) {
++        fail();
++        return;
++    }
++    m_state = State::SCANNING;
++    update();
++    m_timer = g_pHyprlock->addTimer(std::chrono::milliseconds(100), [this](auto, auto) { poll(); }, nullptr);
++}
++
++void CFace::poll() {
++    if (m_stopped || m_sleeping || g_pHyprlock->isFadingOutOrTerminating()) {
++        stopScan();
++        return;
++    }
++    const auto status = m_process.poll();
++    if (!status) {
++        m_timer = g_pHyprlock->addTimer(std::chrono::milliseconds(100), [this](auto, auto) { poll(); }, nullptr);
++        return;
++    }
++    Log::logger->log(Log::INFO, "face: Howdy exited with status {}", *status);
++    if (*status != 0) {
++        fail();
++        return;
++    }
++    m_state = State::SUCCESS;
++    update();
++    m_timer = g_pHyprlock->addTimer(
++        std::chrono::milliseconds(200),
++        [this](auto, auto) {
++            if (!m_stopped && !m_sleeping && !g_pHyprlock->isFadingOutOrTerminating())
++                g_pAuth->enqueueUnlock();
++        },
++        nullptr);
++}
++
++void CFace::fail() {
++    m_state = State::FAILURE;
++    m_shaking = true;
++    update();
++    // Ошибка лица не считается неудачным вводом пароля и не запускает faillock.
++    m_timer = g_pHyprlock->addTimer(
++        std::chrono::milliseconds(800),
++        [this](auto, auto) {
++            if (m_stopped)
++                return;
++            m_shaking = false;
++            update();
++            m_timer = g_pHyprlock->addTimer(std::chrono::milliseconds(2200), [this](auto, auto) {
++                if (m_stopped)
++                    return;
++                m_state = State::READY;
++                update();
++            }, nullptr);
++        },
++        nullptr);
++}
++
++std::optional<std::string> CFace::getLastPrompt() {
++    switch (m_state) {
++        case State::SCANNING: return "";
++        case State::SUCCESS: return "";
++        case State::FAILURE: return m_shaking ? "$FACESHAKE" : "";
++        default: return "";
++    }
++}
++
++void CFace::stopScan() {
++    if (m_timer) {
++        m_timer->cancel();
++        m_timer.reset();
++    }
++    m_process.cancel();
++}
++
++void CFace::terminate() {
++    if (m_stopped)
++        return;
++    m_stopped = true;
++    stopScan();
++    m_login.reset();
++}
+diff --git a/src/auth/Face.hpp b/src/auth/Face.hpp
+new file mode 100644
+index 0000000..14d0e48
+--- /dev/null
++++ b/src/auth/Face.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include "Auth.hpp"
++#include "FaceProcess.hpp"
++#include <sdbus-c++/sdbus-c++.h>
++
++class CFace : public IAuthImplementation {
++  public:
++    ~CFace() override {
++        terminate();
++    }
++    eAuthImplementations getImplType() override {
++        return AUTH_IMPL_FACE;
++    }
++    void init() override;
++    void handleInput(const std::string&) override {}
++    bool checkWaiting() override {
++        return false;
++    }
++    std::optional<std::string> getLastFailText() override {
++        return std::nullopt;
++    }
++    std::optional<std::string> getLastPrompt() override;
++    void                       terminate() override;
++    void                       retry();
++
++  private:
++    enum class State {
++        READY,
++        SCANNING,
++        SUCCESS,
++        FAILURE
++    };
++    State                          m_state    = State::READY;
++    bool                           m_sleeping = true;
++    bool                           m_stopped  = false;
++    bool                           m_shaking  = false;
++    CFaceProcess                   m_process;
++    std::unique_ptr<sdbus::IProxy> m_login;
++    ASP<CTimer>                    m_timer;
++    void                           startScan();
++    void                           poll();
++    void                           stopScan();
++    void                           update();
++    void                           fail();
++};
+diff --git a/src/auth/FaceProcess.hpp b/src/auth/FaceProcess.hpp
+new file mode 100644
+index 0000000..6b32699
+--- /dev/null
++++ b/src/auth/FaceProcess.hpp
+@@ -0,0 +1,89 @@
++#pragma once
++
++#include <chrono>
++#include <optional>
++#include <string>
++#include <vector>
++#include <cerrno>
++#include <csignal>
++#include <spawn.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++extern char** environ;
++
++// Один дочерний процесс; успешна только нормальная остановка с кодом 0.
++class CFaceProcess {
++  public:
++    using Clock                                  = std::chrono::steady_clock;
++    CFaceProcess()                               = default;
++    CFaceProcess(const CFaceProcess&)            = delete;
++    CFaceProcess& operator=(const CFaceProcess&) = delete;
++    ~CFaceProcess() {
++        cancel();
++    }
++
++    bool start(const std::vector<std::string>& command, std::chrono::milliseconds timeout) {
++        if (m_pid > 0 || command.empty())
++            return false;
++        std::vector<char*> argv;
++        for (const auto& arg : command)
++            argv.push_back(const_cast<char*>(arg.c_str()));
++        argv.push_back(nullptr);
++        posix_spawnattr_t attr;
++        if (posix_spawnattr_init(&attr) != 0)
++            return false;
++        const auto groupResult = posix_spawnattr_setpgroup(&attr, 0);
++        const auto flagResult  = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
++        pid_t      pid         = -1;
++        const auto result      = groupResult || flagResult ? EINVAL : posix_spawn(&pid, argv.front(), nullptr, &attr, argv.data(), environ);
++        posix_spawnattr_destroy(&attr);
++        if (result != 0)
++            return false;
++        m_pid      = pid;
++        m_deadline = Clock::now() + timeout;
++        return true;
++    }
++
++    std::optional<int> poll(Clock::time_point now = Clock::now()) {
++        if (m_pid <= 0)
++            return std::nullopt;
++        int   status = 0;
++        pid_t result;
++        do {
++            result = waitpid(m_pid, &status, WNOHANG);
++        } while (result < 0 && errno == EINTR);
++        if (result == m_pid) {
++            m_pid = -1;
++            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
++        }
++        if (result < 0) {
++            m_pid = -1;
++            return 255;
++        }
++        if (now >= m_deadline) {
++            cancel();
++            return 124;
++        }
++        return std::nullopt;
++    }
++
++    void cancel() {
++        if (m_pid <= 0)
++            return;
++        // Своя группа не затрагивает PAM, fprintd и другие экземпляры блокировки.
++        kill(-m_pid, SIGKILL);
++        while (waitpid(m_pid, nullptr, 0) < 0 && errno == EINTR) {}
++        m_pid = -1;
++    }
++    bool running() const {
++        return m_pid > 0;
++    }
++    pid_t pid() const {
++        return m_pid;
++    }
++
++  private:
++    pid_t             m_pid = -1;
++    Clock::time_point m_deadline;
++};
+diff --git a/src/auth/FingerprintFeedback.hpp b/src/auth/FingerprintFeedback.hpp
+new file mode 100644
+index 0000000..9da8032
+--- /dev/null
++++ b/src/auth/FingerprintFeedback.hpp
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include <chrono>
++#include <string>
++
++// Presentation state only: authentication decisions stay in CFingerprint.
++class CFingerprintFeedback {
++  public:
++    using Clock = std::chrono::steady_clock;
++    enum class State {
++        READY,
++        SCANNING,
++        SUCCESS,
++        FAILURE
++    };
++
++    void ready() {
++        m_state = State::READY;
++    }
++    void touch() {
++        m_state = State::SCANNING;
++    }
++    void success() {
++        m_state = State::SUCCESS;
++    }
++    void fail(Clock::time_point now = Clock::now()) {
++        m_state   = State::FAILURE;
++        m_resetAt = now + std::chrono::seconds(3);
++    }
++    bool expire(Clock::time_point now = Clock::now()) {
++        if (m_state != State::FAILURE || now < m_resetAt)
++            return false;
++        m_state = State::READY;
++        return true;
++    }
++    State state() const {
++        return m_state;
++    }
++
++    std::string iconMarkup() const {
++        switch (m_state) {
++            case State::SCANNING: return "<span foreground=\"#a9e5ff\">󰈷</span>";
++            case State::SUCCESS: return "<span foreground=\"#79d99a\">󰈷</span>";
++            case State::FAILURE: return "<span foreground=\"#f27785\">󰈷</span>";
++            default: return "<span foreground=\"#9299a6\">󰈷</span>";
++        }
++    }
++
++    std::string statusMarkup() const {
++        switch (m_state) {
++            case State::SCANNING: return "<span foreground=\"#a9e5ff\">$FPRINTSPINNER</span>";
++            case State::SUCCESS: return "<span foreground=\"#79d99a\">󰄬</span>";
++            case State::FAILURE: return "<span foreground=\"#f27785\">󰅖</span>";
++            default: return "";
++        }
++    }
++
++    std::string markup() const { return iconMarkup() + " " + statusMarkup(); }
++
++  private:
++    State             m_state = State::READY;
++    Clock::time_point m_resetAt{};
++};
+diff --git a/tests/biometric-config.py b/tests/biometric-config.py
+new file mode 100644
+index 0000000..ab238db
+--- /dev/null
++++ b/tests/biometric-config.py
+@@ -0,0 +1,93 @@
++"""Проверки переносимости конфигов; реальные D-Bus и камера не используются."""
++from pathlib import Path
++import runpy
++import subprocess
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++lock = runpy.run_path(sys.argv.pop(1), run_name="test_lock")
++state = lock["build_config"].__globals__
++
++
++class ConfigTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.temp.cleanup)
++        self.home = Path(self.temp.name)
++        self.local = self.home / ".config/dotfiles/biometrics.toml"
++        self.local.parent.mkdir(parents=True)
++        update = patch.dict(state, HOME=str(self.home))
++        update.start()
++        self.addCleanup(update.stop)
++
++    def test_new_machine_and_legacy_flags_do_not_enable_biometrics(self):
++        for flag in ("fingerprint.enabled", "howdy.enabled"):
++            (self.local.parent / flag).touch()
++        settings = lock["biometric_settings"]()
++        self.assertIs(settings["fingerprint"]["enabled"], False)
++        self.assertIs(settings["face"]["enabled"], False)
++        template = self.home / "template.conf"
++        template.write_text("auth {\n fingerprint {\n enabled = @FINGERPRINT@\n @FPRINT_INDICATOR@\n }\n}\n# @IF-FACE@\nauth { face { enabled = true } }\n# @END-FACE@\n# @PER-MONITOR@\n")
++        config = self.home / "result.conf"
++        with patch.dict(state, TEMPLATE=str(template), CONFIG=str(config), BG_DIR=str(self.home / "bg"), portrait_backgrounds=lambda _: ""), patch.object(state["subprocess"], "run", return_value=subprocess.CompletedProcess([], 0, "[]")), patch.dict(state, fingerprint_available=unittest.mock.Mock(), face_available=unittest.mock.Mock()):
++            lock["build_config"](False, False)
++            state["fingerprint_available"].assert_not_called()
++            state["face_available"].assert_not_called()
++        self.assertIn("enabled = false", config.read_text())
++        self.assertNotIn("face {", config.read_text())
++
++    def test_explicit_config_and_invalid_toml(self):
++        self.local.write_text('[fingerprint]\nenabled=true\nusb_ids=["27c6:6092"]\n[face]\nenabled=true\n')
++        self.assertTrue(lock["biometric_settings"]()["face"]["enabled"])
++        self.local.write_text("broken [toml")
++        import contextlib
++        import io
++        with contextlib.redirect_stderr(io.StringIO()):
++            settings = lock["biometric_settings"]()
++        self.assertFalse(settings["face"]["enabled"])
++        self.assertFalse(settings["fingerprint"]["enabled"])
++
++    def test_absent_and_matching_usb_sensor(self):
++        usb = self.home / "usb/1-1"
++        usb.mkdir(parents=True)
++        (usb / "idVendor").write_text("27c6\n")
++        (usb / "idProduct").write_text("6092\n")
++        with patch.dict(state, Path=lambda _: usb.parent):
++            self.assertFalse(lock["fingerprint_available"]([]))
++            self.assertFalse(lock["fingerprint_available"](["ffff:ffff"]))
++            self.assertTrue(lock["fingerprint_available"](["27C6:6092"]))
++            (usb / "idVendor").unlink()
++            self.assertFalse(lock["fingerprint_available"](["27c6:6092"]))
++
++    def test_absent_camera_does_not_enable_face(self):
++        root = self.home / "howdy"
++        root.mkdir()
++        (root / "config.ini").write_text(f"[video]\ndevice_path={self.home / 'absent-video'}\n")
++        with patch.dict(state, Path=lambda _: root):
++            self.assertFalse(lock["face_available"]())
++
++    def test_rgb_camera_rejected_and_ir_camera_allowed(self):
++        import os
++        import pwd
++        root = self.home / "howdy"
++        (root / "models").mkdir(parents=True)
++        (root / "models" / f"{pwd.getpwuid(os.getuid()).pw_name}.dat").touch()
++        (root / "compare.py").touch()
++        camera = self.home / "video2"
++        camera.touch()
++        (root / "config.ini").write_text(f"[video]\ndevice_path={camera}\n")
++        sysfs = self.home / "sysfs"
++        (sysfs / "video2").mkdir(parents=True)
++        name = sysfs / "video2/name"
++        def path(value):
++            return {"/usr/lib/security/howdy": root, "/sys/class/video4linux": sysfs}.get(str(value), Path(value))
++        with patch.dict(state, Path=path), patch.object(state["stat"], "S_ISCHR", return_value=True):
++            name.write_text("FHD RGB Camera")
++            self.assertFalse(lock["face_available"]())
++            name.write_text("FHD IR Camera")
++            self.assertTrue(lock["face_available"]())
++
++
++unittest.main()
+diff --git a/tests/face-process.cpp b/tests/face-process.cpp
+new file mode 100644
+index 0000000..4c14772
+--- /dev/null
++++ b/tests/face-process.cpp
+@@ -0,0 +1,52 @@
++#include "../src/auth/FaceProcess.hpp"
++#include <cassert>
++#include <iostream>
++#include <thread>
++
++using namespace std::chrono_literals;
++
++static int finish(CFaceProcess& process) {
++    const auto deadline = CFaceProcess::Clock::now() + 3s;
++    while (CFaceProcess::Clock::now() < deadline) {
++        if (const auto status = process.poll())
++            return *status;
++        std::this_thread::sleep_for(5ms);
++    }
++    assert(false && "child did not finish in time");
++    return -1;
++}
++
++int main() {
++    CFaceProcess process;
++    assert(!process.start({"/nonexistent/howdy"}, 1s));
++    assert(!process.running());
++    assert(process.start({"/bin/sh", "-c", "exit 0"}, 1s));
++    assert(!process.start({"/usr/bin/true"}, 1s));
++    assert(finish(process) == 0);
++    assert(process.start({"/bin/sh", "-c", "exit 11"}, 1s));
++    assert(finish(process) == 11);
++    assert(process.start({"/usr/bin/sleep", "30"}, 1s));
++    const auto signaled = process.pid();
++    assert(kill(signaled, SIGTERM) == 0);
++    assert(finish(process) == 128 + SIGTERM);
++    assert(process.start({"/usr/bin/sleep", "30"}, 1s));
++    const auto expired = process.pid();
++    assert(process.poll(CFaceProcess::Clock::now() + 2s) == 124);
++    assert(!process.running());
++    assert(kill(expired, 0) < 0 && errno == ESRCH);
++    assert(waitpid(expired, nullptr, WNOHANG) < 0 && errno == ECHILD);
++    assert(process.start({"/usr/bin/sleep", "30"}, 1s));
++    const auto canceled = process.pid();
++    process.cancel();
++    process.cancel();
++    assert(kill(canceled, 0) < 0 && errno == ESRCH);
++    assert(!process.poll());
++    pid_t destroyed;
++    {
++        CFaceProcess scoped;
++        assert(scoped.start({"/usr/bin/sleep", "30"}, 1s));
++        destroyed = scoped.pid();
++    }
++    assert(kill(destroyed, 0) < 0 && errno == ESRCH);
++    std::cout << "PASS: success, rejection, signals, timeout, cancellation, reaping and destructor cleanup\n";
++}
+diff --git a/tests/fingerprint-feedback.cpp b/tests/fingerprint-feedback.cpp
+new file mode 100644
+index 0000000..f6dcf65
+--- /dev/null
++++ b/tests/fingerprint-feedback.cpp
+@@ -0,0 +1,40 @@
++#include "../src/auth/FingerprintFeedback.hpp"
++#include <cassert>
++#include <iostream>
++
++int main() {
++    using F = CFingerprintFeedback;
++    using namespace std::chrono_literals;
++    F          feedback;
++    const auto now = F::Clock::now();
++    assert(feedback.state() == F::State::READY);
++    assert(feedback.statusMarkup().empty());
++    feedback.touch();
++    assert(feedback.state() == F::State::SCANNING);
++    assert(feedback.markup().contains("$FPRINTSPINNER"));
++    assert(feedback.iconMarkup().contains("#a9e5ff"));
++    feedback.fail(now);
++    assert(!feedback.expire(now + 2999ms));
++    assert(feedback.state() == F::State::FAILURE);
++    assert(feedback.iconMarkup().contains("#f27785"));
++    assert(feedback.statusMarkup().contains("#f27785"));
++    assert(feedback.expire(now + 3000ms));
++    assert(feedback.state() == F::State::READY);
++    feedback.fail(now);
++    feedback.fail(now + 2000ms);
++    assert(!feedback.expire(now + 3000ms));
++    assert(feedback.expire(now + 5000ms));
++    feedback.fail(now);
++    feedback.touch();
++    assert(!feedback.expire(now + 3000ms));
++    assert(feedback.state() == F::State::SCANNING);
++    feedback.success();
++    assert(!feedback.expire(now + 9000ms));
++    assert(feedback.state() == F::State::SUCCESS);
++    assert(feedback.iconMarkup().contains("#79d99a"));
++    assert(feedback.statusMarkup().contains("#79d99a"));
++    assert(!feedback.markup().contains("$FPRINTSPINNER"));
++    feedback.ready();
++    assert(feedback.state() == F::State::READY);
++    std::cout << "PASS: feedback states, three-second reset, repeated failures, new touch, success, resume\n";
++}
+diff --git a/tests/lock-face.py b/tests/lock-face.py
+new file mode 100644
+index 0000000..5657f5c
+--- /dev/null
++++ b/tests/lock-face.py
+@@ -0,0 +1,107 @@
++import configparser
++import contextlib
++import importlib.machinery
++import importlib.util
++import io
++import json
++import os
++from pathlib import Path
++import pwd
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++helper = sys.argv.pop(1)
++loader = importlib.machinery.SourceFileLoader("lock_face", helper)
++spec = importlib.util.spec_from_loader(loader.name, loader)
++face = importlib.util.module_from_spec(spec)
++loader.exec_module(face)
++original_config = configparser.ConfigParser
++
++
++class FacePolicyTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.temp.cleanup)
++        self.root = Path(self.temp.name)
++        self.user = pwd.getpwuid(os.getuid()).pw_name
++        (self.root / "models").mkdir()
++        (self.root / "models" / f"{self.user}.dat").write_text(json.dumps([{"id": 0}]))
++        self.config = self.root / "config.ini"
++        self.config.write_text("[core]\ndisabled=false\nignore_ssh=true\nignore_closed_lid=true\n[video]\ndevice_path=/dev/video2\n[snapshots]\ncapture_failed=true\ncapture_successful=true\n")
++        for item in (patch.object(face, "HOWDY", self.root), patch.dict(os.environ, {}, clear=True),
++                     patch.object(face, "BIOMETRIC_CONFIGS", (self.root / "biometrics.toml",)),
++                     patch.object(face.LockConfig, "dark_threshold_override", None),
++                     patch.object(face.glob, "glob", return_value=[]), patch.object(sys, "argv", [helper, "--authenticate"]),
++                     patch.object(configparser, "ConfigParser", original_config), patch.object(os, "getuid", return_value=os.getuid())):
++            item.start()
++            self.addCleanup(item.stop)
++
++    def test_only_howdy_exit_zero_succeeds(self):
++        for code in (0, 10, 11, 12, 13, 1):
++            def compare(path, run_name):
++                self.assertEqual(path, str(self.root / "compare.py"))
++                self.assertEqual(sys.argv[1], self.user)
++                raise SystemExit(code)
++            with patch.object(face.runpy, "run_path", side_effect=compare):
++                with self.assertRaises(SystemExit) as result:
++                    face.main()
++                self.assertEqual(result.exception.code, code)
++            sys.argv = [helper, "--authenticate"]
++
++    def test_unexpected_return_rejects(self):
++        with patch.object(face.runpy, "run_path", return_value={}):
++            self.assertEqual(face.main(), 12)
++
++    def test_disabled_and_ssh_do_not_run_howdy(self):
++        with patch.object(face.runpy, "run_path") as runner, contextlib.redirect_stderr(io.StringIO()):
++            os.environ["SSH_CONNECTION"] = "test"
++            self.assertEqual(face.main(), 12)
++            os.environ.clear()
++            self.config.write_text(self.config.read_text().replace("disabled=false", "disabled=true"))
++            self.assertEqual(face.main(), 12)
++            runner.assert_not_called()
++
++    def test_closed_lid_rejects(self):
++        lid = self.root / "lid-state"
++        lid.write_text("state: closed")
++        with patch.object(face.glob, "glob", return_value=[str(lid)]), patch.object(face.runpy, "run_path") as runner, contextlib.redirect_stderr(io.StringIO()):
++            self.assertEqual(face.main(), 12)
++            runner.assert_not_called()
++
++    def test_missing_or_invalid_model_rejects(self):
++        model = self.root / "models" / f"{self.user}.dat"
++        with patch.object(face.runpy, "run_path") as runner, contextlib.redirect_stderr(io.StringIO()):
++            for value in ("[]", "invalid"):
++                model.write_text(value)
++                self.assertEqual(face.main(), 12)
++            model.unlink()
++            self.assertEqual(face.main(), 12)
++            runner.assert_not_called()
++
++    def test_snapshots_disabled_only_in_this_process(self):
++        before = self.config.read_bytes()
++        active = face.LockConfig()
++        active.read(self.config)
++        self.assertFalse(active.getboolean("snapshots", "capture_failed"))
++        self.assertFalse(active.getboolean("snapshots", "capture_successful"))
++        source = original_config()
++        source.read(self.config)
++        self.assertTrue(source.getboolean("snapshots", "capture_successful"))
++        self.assertEqual(self.config.read_bytes(), before)
++
++    def test_dark_threshold_override_does_not_change_face_certainty(self):
++        (self.root / "biometrics.toml").write_text("[face]\ndark_threshold=95\n")
++        face.LockConfig.dark_threshold_override = face.configured_dark_threshold()
++        active = face.LockConfig()
++        active.read_string("[video]\ndark_threshold=50\ncertainty=3.5\n")
++        self.assertEqual(active.getfloat("video", "dark_threshold"), 95)
++        self.assertEqual(active.getfloat("video", "certainty"), 3.5)
++        for value in ("true", "100", "-1", '"95"'):
++            (self.root / "biometrics.toml").write_text(f"[face]\ndark_threshold={value}\n")
++            with self.assertRaises(ValueError):
++                face.configured_dark_threshold()
++
++
++unittest.main()
+diff --git a/tests/pam-cancel.cpp b/tests/pam-cancel.cpp
+new file mode 100644
+index 0000000..99e5205
+--- /dev/null
++++ b/tests/pam-cancel.cpp
+@@ -0,0 +1,79 @@
++#include "pam-fake-core.hpp"
++#include "../src/auth/Pam.hpp"
++#include <security/pam_appl.h>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <thread>
++using namespace std::chrono_literals;
++std::atomic_int starts = 0, failures = 0, unlocks = 0;
++struct FakePam {
++    pam_conv conv;
++};
++extern "C" int pam_start(const char*, const char*, const pam_conv* conv, pam_handle_t** out) {
++    ++starts;
++    *out = reinterpret_cast<pam_handle_t*>(new FakePam{*conv});
++    return PAM_SUCCESS;
++}
++extern "C" int pam_authenticate(pam_handle_t* h, int) {
++    auto               p = reinterpret_cast<FakePam*>(h);
++    pam_message        msg{PAM_PROMPT_ECHO_OFF, "Password:"};
++    const pam_message* messages[] = {&msg};
++    pam_response*      reply      = nullptr;
++    int                result     = p->conv.conv(1, messages, &reply, p->conv.appdata_ptr);
++    bool               good       = result == PAM_SUCCESS && reply && reply[0].resp && std::strcmp(reply[0].resp, "test-password") == 0;
++    if (reply) {
++        std::free(reply[0].resp);
++        std::free(reply);
++    }
++    if (!good)
++        ++failures;
++    return good ? PAM_SUCCESS : PAM_AUTH_ERR;
++}
++extern "C" int pam_end(pam_handle_t* h, int) {
++    delete reinterpret_cast<FakePam*>(h);
++    return PAM_SUCCESS;
++}
++std::string getUsernameForCurrentUid() {
++    return "fixture-user";
++}
++CAuth::CAuth() {}
++void CAuth::enqueueFail(const std::string&, eAuthImplementations) {}
++void CAuth::enqueueUnlock() {
++    ++unlocks;
++}
++int main() {
++    g_pAuth = makeUnique<CAuth>();
++    for (int i = 0; i < 3; ++i) {
++        fading = false;
++        CPam p;
++        p.init();
++        std::this_thread::sleep_for(100ms);
++        fading = true;
++        p.terminate();
++    }
++    std::cout << "Biometric-only unlocks: pam_start=" << starts << " rejected conversations=" << failures << "\n";
++    if (starts != 0 || failures != 0)
++        return 1;
++    fading = false;
++    CPam p;
++    p.init();
++    p.handleInput("test-password");
++    for (int i = 0; i < 100 && unlocks == 0; ++i)
++        std::this_thread::sleep_for(10ms);
++    p.terminate();
++    std::cout << "Password submitted: calls=" << starts << " successful unlocks=" << unlocks << "\n";
++    if (starts != 1 || unlocks != 1)
++        return 2;
++    CPam retry;
++    retry.init();
++    retry.handleInput("wrong-password");
++    for (int i = 0; i < 100 && (failures == 0 || retry.checkWaiting()); ++i)
++        std::this_thread::sleep_for(10ms);
++    retry.handleInput("test-password");
++    for (int i = 0; i < 100 && unlocks < 2; ++i)
++        std::this_thread::sleep_for(10ms);
++    retry.terminate();
++    std::cout << "Wrong password then retry: calls=" << starts << " failures=" << failures << " unlocks=" << unlocks << "\n";
++    return starts == 3 && failures == 1 && unlocks == 2 ? 0 : 3;
++}
+diff --git a/tests/pam-cancel.py b/tests/pam-cancel.py
+new file mode 100644
+index 0000000..cc078d7
+--- /dev/null
++++ b/tests/pam-cancel.py
+@@ -0,0 +1,30 @@
++# Настоящий CPam со стендовыми PAM-функциями: системный PAM никогда не вызывается.
++import json
++from pathlib import Path
++import shlex
++import subprocess
++import tempfile
++
++source_dir = Path(__file__).resolve().parents[1]
++with tempfile.TemporaryDirectory(prefix="hyprlock-pam-test-") as temp:
++    root = Path(temp)
++    source = (source_dir / "src/auth/Pam.cpp").read_text()
++    replacements = {
++        "Pam.hpp": source_dir / "src/auth/Pam.hpp",
++        "../core/hyprlock.hpp": source_dir / "tests/pam-fake-core.hpp",
++        "../config/ConfigManager.hpp": source_dir / "tests/pam-fake-config.hpp",
++        "../helpers/Log.hpp": source_dir / "src/helpers/Log.hpp",
++        "../helpers/MiscFunctions.hpp": source_dir / "src/helpers/MiscFunctions.hpp",
++    }
++    for name, path in replacements.items():
++        source = source.replace(f'#include "{name}"', f'#include "{path}"')
++    (root / "pam-under-test.cpp").write_text(source)
++    entries = json.loads((source_dir / "build/compile_commands.json").read_text())
++    command = shlex.split(next(e["command"] for e in entries if e["file"].endswith("/auth/Pam.cpp")))
++    command = command[:command.index("-o")] + [str(root / "pam-under-test.cpp"),
++        str(source_dir / "tests/pam-cancel.cpp"), "-lhyprutils", "-lhyprlang", "-o", str(root / "harness")]
++    result = subprocess.run(command, capture_output=True, text=True)
++    if result.returncode:
++        print((result.stdout + result.stderr)[-3000:])
++        raise SystemExit(result.returncode)
++    raise SystemExit(subprocess.run([str(root / "harness")], timeout=5).returncode)
+diff --git a/tests/pam-fake-config.hpp b/tests/pam-fake-config.hpp
+new file mode 100644
+index 0000000..e9d9658
+--- /dev/null
++++ b/tests/pam-fake-config.hpp
+@@ -0,0 +1,10 @@
++#pragma once
++struct FakeConfig {
++    template <class T>
++    T* getValue(const std::string&) {
++        static T value = "hyprlock";
++        return &value;
++    }
++};
++inline FakeConfig fakeConfig;
++inline auto       g_pConfigManager = &fakeConfig;
+diff --git a/tests/pam-fake-core.hpp b/tests/pam-fake-core.hpp
+new file mode 100644
+index 0000000..4680bbe
+--- /dev/null
++++ b/tests/pam-fake-core.hpp
+@@ -0,0 +1,14 @@
++#pragma once
++#include <atomic>
++inline std::atomic_bool fading  = false;
++inline std::atomic_int  prompts = 0;
++struct FakeLock {
++    bool isFadingOutOrTerminating() {
++        return fading;
++    }
++    void enqueueForceUpdateTimers() {
++        ++prompts;
++    }
++};
++inline FakeLock fakeLock;
++inline auto     g_pHyprlock = &fakeLock;

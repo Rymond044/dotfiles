@@ -1,0 +1,113 @@
+#!/usr/bin/python3
+"""Проверка Howdy от имени владельца сессии, без изменения PAM и конфига Howdy."""
+
+import argparse
+import configparser
+import glob
+import json
+import os
+from pathlib import Path
+import pwd
+import runpy
+import sys
+import tomllib
+
+HOWDY = Path("/usr/lib/security/howdy")
+BIOMETRIC_CONFIGS = (
+    Path.home() / ".config/hypr/biometrics.toml",
+    Path.home() / ".config/dotfiles/biometrics.toml",
+)
+
+
+def configured_dark_threshold():
+    value = None
+    for path in BIOMETRIC_CONFIGS:
+        if not path.exists():
+            continue
+        with path.open("rb") as stream:
+            settings = tomllib.load(stream)
+        section = settings.get("face", {})
+        if isinstance(section, dict) and "dark_threshold" in section:
+            value = section["dark_threshold"]
+    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 100):
+        raise ValueError("face.dark_threshold must be a number from 0 to less than 100")
+    return value
+
+
+class LockConfig(configparser.ConfigParser):
+    dark_threshold_override = None
+
+    def getfloat(self, section, option, *args, **kwargs):
+        if section == "video" and option == "dark_threshold" and self.dark_threshold_override is not None:
+            return self.dark_threshold_override
+        return super().getfloat(section, option, *args, **kwargs)
+
+    def getboolean(self, section, option, *args, **kwargs):
+        # При блокировке не сохраняем фотографии и не требуем записи в системный каталог.
+        if section == "snapshots" and option in {"capture_failed", "capture_successful"}:
+            return False
+        return super().getboolean(section, option, *args, **kwargs)
+
+
+def allowed(config):
+    if config.getboolean("core", "disabled", fallback=False):
+        return False
+    if config.getboolean("core", "ignore_ssh", fallback=True) and any(
+        os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSHD_OPTS")
+    ):
+        return False
+    if config.getboolean("core", "ignore_closed_lid", fallback=True):
+        for path in glob.glob("/proc/acpi/button/lid/*/state"):
+            if "closed" in Path(path).read_text():
+                return False
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hyprlock-only Howdy check for the current user")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--check", action="store_true", help="Check access and dependencies without opening the camera")
+    group.add_argument("--authenticate", action="store_true", help="Run one face recognition attempt")
+    args = parser.parse_args()
+    if os.getuid() == 0:
+        parser.error("Run this helper as your normal desktop user")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        LockConfig.dark_threshold_override = configured_dark_threshold()
+        config = LockConfig()
+        with (HOWDY / "config.ini").open() as stream:
+            config.read_file(stream)
+        with (HOWDY / "models" / f"{user}.dat").open() as stream:
+            models = json.load(stream)
+        if not models:
+            raise ValueError("No enrolled face model")
+        if not allowed(config):
+            print("Howdy is disabled for this session", file=sys.stderr)
+            return 12
+        os.environ["OPENBLAS_NUM_THREADS"] = "1"
+        os.environ["OMP_NUM_THREADS"] = "2"
+        if args.check:
+            import dlib
+            import cv2
+            dlib.shape_predictor(str(HOWDY / "dlib-data" / "shape_predictor_5_face_landmarks.dat"))
+            dlib.face_recognition_model_v1(str(HOWDY / "dlib-data" / "dlib_face_recognition_resnet_model_v1.dat"))
+            if not os.access(HOWDY / "compare.py", os.R_OK):
+                raise PermissionError("Cannot read Howdy compare.py")
+            print(f"Ready: {user}, {config.get('video', 'device_path')}, dlib {dlib.__version__}, OpenCV {cv2.__version__}; "
+                  f"dark_threshold={config.getfloat('video', 'dark_threshold')}, certainty={config.getfloat('video', 'certainty')}")
+            return 0
+        # Используем сам Howdy с исходным порогом совпадения и таймаутом. Локально
+        # меняется только отсев тёмных кадров и снимки; системный config.ini не пишется.
+        configparser.ConfigParser = LockConfig
+        sys.path.insert(0, str(HOWDY))
+        sys.argv = [str(HOWDY / "compare.py"), user]
+        runpy.run_path(sys.argv[0], run_name="__main__")
+        # Штатный compare.py всегда завершает работу через SystemExit. Возврат — ошибка.
+        return 12
+    except (OSError, ValueError, ImportError, configparser.Error) as error:
+        print(f"Howdy unavailable: {error}", file=sys.stderr)
+        return 12
+
+
+if __name__ == "__main__":
+    sys.exit(main())

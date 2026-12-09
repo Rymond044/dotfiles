@@ -26,11 +26,14 @@ Liquid glass (binc/glass on): фон со стеклянной пилюлей ~/
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import sys
 import time
+import tomllib
 import zlib
 
 HOME = os.path.expanduser("~")
@@ -43,8 +46,68 @@ BG_MAX = 1920
 WALLS_OUTPUTS = f"{CACHE}/walls/outputs.json"  # кадры для портретных мониторов от walls apply
 GLASS_OFF = f"{os.environ.get('XDG_STATE_HOME', f'{HOME}/.local/state')}/glass/off"
 LOCKGLASS = f"{HOME}/.config/binc/lockglass"
+LOCAL_HYPRLOCK = f"{HOME}/.local/libexec/hyprlock-fingerprint"
 GLASS_JOB = f"{BG_DIR}/glass/job.json"
 USED_BG: set[str] = set()
+
+
+def biometric_settings() -> dict:
+    """Явные настройки вместо переносимых между компьютерами флагов enabled."""
+    settings = {
+        "fingerprint": {"enabled": False, "usb_ids": []},
+        "face": {"enabled": False, "top_offset": 36, "icon_size": 14},
+    }
+    try:
+        for path in (f"{HOME}/.config/hypr/biometrics.toml", f"{HOME}/.config/dotfiles/biometrics.toml"):
+            if not os.path.isfile(path):
+                continue
+            with open(path, "rb") as stream:
+                data = tomllib.load(stream)
+            for name in settings:
+                if isinstance(data.get(name), dict):
+                    settings[name].update(data[name])
+    except (OSError, ValueError) as error:
+        print(f"lock: invalid biometrics config, biometrics disabled ({error})", file=sys.stderr)
+        settings["fingerprint"]["enabled"] = settings["face"]["enabled"] = False
+    return settings
+
+
+def fingerprint_available(usb_ids: list) -> bool:
+    """Проверка sysfs, без запуска D-Bus/fprintd на компьютере без датчика."""
+    if not isinstance(usb_ids, list):
+        return False
+    allowed = {value.lower() for value in usb_ids if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}", value)}
+    if not allowed:
+        return False
+    for path in Path("/sys/bus/usb/devices").glob("*/idVendor"):
+        try:
+            device = f"{path.read_text().strip()}:{(path.parent / 'idProduct').read_text().strip()}".lower()
+            if device in allowed:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def face_available() -> bool:
+    """Проверка файлов и видеоустройства, без открытия камеры и импорта dlib."""
+    import configparser
+    import pwd
+    try:
+        root = Path("/usr/lib/security/howdy")
+        config = configparser.ConfigParser()
+        with (root / "config.ini").open() as stream:
+            config.read_file(stream)
+        if config.getboolean("core", "disabled", fallback=False):
+            return False
+        device = config.get("video", "device_path", fallback="")
+        model = root / "models" / f"{pwd.getpwuid(os.getuid()).pw_name}.dat"
+        if not device or not stat.S_ISCHR(os.stat(device).st_mode):
+            return False
+        name = (Path("/sys/class/video4linux") / Path(os.path.realpath(device)).name / "name").read_text()
+        return bool(re.search(r"\bir\b|infrared", name, re.I)) and os.access(model, os.R_OK) and os.access(root / "compare.py", os.R_OK)
+    except (OSError, ValueError, configparser.Error):
+        return False
 
 
 def small_background(path: str) -> str:
@@ -145,8 +208,15 @@ def build_config(glass: bool, prepare: bool) -> dict:
     """Собрать конфиг; вернуть файлы стекла ({} — конфиг без стекла)."""
     with open(TEMPLATE) as f:
         text = f.read()
-    fingerprint = os.path.isfile(f"{HOME}/.config/dotfiles/fingerprint.enabled")
+    settings = biometric_settings()
+    fingerprint = settings["fingerprint"].get("enabled") is True and fingerprint_available(settings["fingerprint"].get("usb_ids"))
     text = text.replace("@FINGERPRINT@", "true" if fingerprint else "false")
+    indicator = fingerprint and os.access(LOCAL_HYPRLOCK, os.X_OK)
+    face = settings["face"].get("enabled") is True and os.access(LOCAL_HYPRLOCK, os.X_OK) and face_available()
+    text = re.sub(r"(?ms)^# @IF-FACE@\n(.*?)^# @END-FACE@\n?", lambda m: m.group(1) if face else "", text)
+    text = text.replace("@FACE_HELPER@", f"{HOME}/.config/binc/lock-face")
+    text = text.replace("@FPRINT_INDICATOR@", "indicator = true" if indicator else "")
+    text = text.replace("@FPRINT_ICON@", "$FPRINTICON" if indicator else "$FPRINTPROMPT")
     spec = re.search(r"^# @GLASS@ (.*)$", text, flags=re.M)
     monitors = json.loads(
         subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=2, check=True).stdout
@@ -181,6 +251,14 @@ def build_config(glass: bool, prepare: bool) -> dict:
         scale = m["scale"]
         g = frames.get(m["name"], {})
         text = block.replace("@MONITOR@", m["name"]).replace("@FRAME@", g.get("bg", ""))
+        # Индикатор центрирован рядом с правым краем поля в обоих режимах оформления.
+        text = text.replace("@FPRINT_X@", str(round((139 if glass else 104) * scale)))
+        try:
+            top = max(8, min(160, int(settings["face"].get("top_offset", 36))))
+            size = max(8, min(64, int(settings["face"].get("icon_size", 14))))
+        except (ValueError, TypeError):
+            top, size = 36, 14
+        text = text.replace("@FACE_TOP@", str(-round(top * scale))).replace("@FACE_SIZE@", str(round(size * scale)))
         text = text.replace("@CLOCK@", g.get("clock", "")).replace("@CLOCKSIZE@", str(g.get("clock_size", 0)))
         text = re.sub(r"@(-?\d+(?:\.\d+)?)@", lambda x: str(round(float(x.group(1)) * scale)), text)
         parts.append(f"# --- {m['name']} (scale {scale}) ---{text}")
@@ -259,7 +337,8 @@ def main() -> None:
             [LOCKGLASS, "watch", str(os.getpid())],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
         )
-    os.execvp("hyprlock", ["hyprlock", *sys.argv[1:]])
+    binary = LOCAL_HYPRLOCK if os.access(LOCAL_HYPRLOCK, os.X_OK) else "hyprlock"
+    os.execvp(binary, [binary, *sys.argv[1:]])
 
 
 if __name__ == "__main__":
