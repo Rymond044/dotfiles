@@ -36,13 +36,23 @@ new=$(jq --argjson c "$compact" --argjson m "$medium" --arg d "$conf_dir" '
 	| map(select(.outputs | length > 0) | { name, output: .outputs, include })
 ' <<<"$monitors")
 
-if [[ ${1:-} != --force ]] && pgrep -x waybar >/dev/null && [[ -f $out ]] && [[ $new == "$(<"$out")" ]]; then
+if [[ ${1:-} != --force ]] && pgrep -u "$UID" -x waybar >/dev/null && [[ -f $out ]] && [[ $new == "$(<"$out")" ]]; then
 	exit 0
 fi
 
 printf '%s\n' "$new" >"$out"
 # Состояние плеера для custom/playerctl* (идемпотентно; юнит живёт до конца сессии).
 systemctl --user start waybar-player.service || true
-pkill -x waybar || true
-while pgrep -x waybar >/dev/null; do sleep 0.05; done
-setsid -f waybar -c "$out" -s "$conf_dir/style.css" </dev/null >/dev/null 2>&1 9>&-
+pkill -u "$UID" -x waybar || true
+# Зависший процесс не должен навсегда удерживать launch.lock и очередь hotplug.
+for ((attempt = 0; attempt < 100; attempt++)); do
+	pgrep -u "$UID" -x waybar >/dev/null || break
+	sleep 0.05
+done
+if pgrep -u "$UID" -x waybar >/dev/null; then
+	echo 'waybar: old process did not stop within 5 seconds; refusing to start a second bar' >&2
+	exit 1
+fi
+# Как остальные демоны: scope UWSM привязан к графической сессии; ошибки — в журнале.
+# Дочерний процесс не наследует launch.lock.
+systemd-cat --identifier=waybar uwsm app -s b -- waybar -c "$out" -s "$conf_dir/style.css" </dev/null 9>&- &

@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Придержать сон, пока hyprlock не дорисуется (юнит sleep-hold.service).
+"""Подготовить экран ко сну и выключению (юнит sleep-hold.service).
 
 hypridle (inhibit_sleep = 3) отпускает сон на первом кадре блокировки — через ~0,1 с. Fade-in hyprlock (0,5 с)
 и надписи (рисуются асинхронно) к этому моменту не готовы: экран засыпал полупрозрачным / без часов.
 Здесь своя delay-блокировка logind: на PrepareForSleep ждём, пока hypridle скажет «заблокировано»
 (ScreenSaver.GetActive), ещё HOLD секунд — и отпускаем. Верхний предел — InhibitDelayMaxSec logind (2 с).
 Без root: delay-блокировку сна активной сессии polkit разрешает пользователю.
+
+Перед выключением по PrepareForShutdown гасим все выходы, затем сразу отпускаем
+отдельную delay-блокировку shutdown. Так остановка обоев и панелей уже не видна.
+Новых процессов или таймеров в простое нет; отмена выключения возвращает экран.
 """
 
 import os
+import subprocess
 import time
 
 import gi
@@ -19,9 +24,11 @@ from gi.repository import Gio, GLib  # noqa: E402
 HOLD = 0.8  # fade-in 0,5 с + запас на надписи
 LOCK_WAIT = 1.5  # сессия так и не заблокировалась — не держать дольше
 
-system = Gio.bus_get_sync(Gio.BusType.SYSTEM)
-session = Gio.bus_get_sync(Gio.BusType.SESSION)
+system = None
+session = None
 fd = -1
+shutdown_fd = -1
+shutting_down = False
 
 
 def take() -> None:
@@ -71,9 +78,69 @@ def on_sleep(_conn, _sender, _path, _iface, _signal, params) -> None:
         take()
 
 
-system.signal_subscribe(
-    "org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "/org/freedesktop/login1",
-    None, Gio.DBusSignalFlags.NONE, on_sleep,
-)
-take()
-GLib.MainLoop().run()
+def take_shutdown() -> None:
+    global shutdown_fd
+    if shutdown_fd >= 0:
+        return
+    try:
+        res, fds = system.call_with_unix_fd_list_sync(
+            "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+            GLib.Variant("(ssss)", ("shutdown", "sleep-hold", "Blank displays before session teardown", "delay")),
+            GLib.VariantType("(h)"), Gio.DBusCallFlags.NONE, 1000, None, None,
+        )
+        shutdown_fd = fds.get(res.unpack()[0])
+    except GLib.Error as e:
+        print(f"sleep-hold: shutdown inhibitor unavailable: {e.message}", flush=True)
+
+
+def set_dpms(state: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["hyprctl", "dispatch", f'hl.dsp.dpms({{ action = "{state}" }})'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=0.75,
+        )
+        if result.returncode == 0 and result.stdout.strip() == "ok":
+            return True
+        print(f"sleep-hold: DPMS {state} failed: {result.stdout.strip()}", flush=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"sleep-hold: DPMS {state} failed: {e}", flush=True)
+    return False
+
+
+def on_shutdown(_conn, _sender, _path, _iface, _signal, params) -> None:
+    global shutdown_fd, shutting_down
+    if params.unpack()[0]:
+        # Без inhibitor нельзя гарантировать порядок относительно остановки композитора.
+        if shutting_down or shutdown_fd < 0:
+            return
+        shutting_down = True
+        try:
+            set_dpms("off")
+        except OSError as e:
+            print(f"sleep-hold: could not blank displays: {e}", flush=True)
+        finally:
+            os.close(shutdown_fd)
+            shutdown_fd = -1
+    else:
+        if shutting_down:
+            set_dpms("on")
+            shutting_down = False
+        take_shutdown()
+
+
+def main() -> None:
+    global system, session
+    system = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    session = Gio.bus_get_sync(Gio.BusType.SESSION)
+    for signal, callback in (("PrepareForSleep", on_sleep), ("PrepareForShutdown", on_shutdown)):
+        system.signal_subscribe(
+            "org.freedesktop.login1", "org.freedesktop.login1.Manager", signal, "/org/freedesktop/login1",
+            None, Gio.DBusSignalFlags.NONE, callback,
+        )
+    take()
+    take_shutdown()
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()
