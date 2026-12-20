@@ -12,7 +12,7 @@
 -- See https://wiki.hypr.land/Configuring/Keywords/
 -- Set programs that you use
 local terminal = "kitty"
-local fileManager = "nautilus"
+local fileManager = "nautilus --new-window"
 local controlCenter = "~/.config/binc/cc" -- Wi-Fi, BT, звук, питание, система… (папка CC в quickseek)
 local session = "qs -p ~/Apps/quickseek ipc call quickseek folder session" -- Lock, Suspend, Restart…
 local browser = "chromium" -- флаги в ~/.config/chromium-flags.conf
@@ -53,6 +53,20 @@ hl.bind(
 hl.bind(mainMod .. " + ESCAPE", hl.dsp.exec_cmd(session))
 hl.bind(mainMod .. " + SHIFT + B", hl.dsp.exec_cmd(browser))
 hl.bind(mainMod .. " + F", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }))
+
+-- Общий лейаут для всех воркспейсов; reload возвращает dwindle из looknfeel.lua.
+hl.bind(mainMod .. " + SHIFT + L", function()
+	local layouts = { "dwindle", "master", "scrolling", "monocle" }
+	local current = hl.get_config("general.layout")
+	local next_layout = layouts[1]
+	for i, layout in ipairs(layouts) do
+		if layout == current then
+			next_layout = layouts[i % #layouts + 1]
+			break
+		end
+	end
+	hl.config({ general = { layout = next_layout } })
+end, { description = "Cycle window layouts on all workspaces" })
 
 -- bind = CTRL, Space, exec, kando --trigger menu1
 

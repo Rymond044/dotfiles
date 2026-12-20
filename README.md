@@ -17,6 +17,7 @@ My Arch Linux desktop runs Hyprland with a Lua configuration. Waybar adapts to e
 | Super + V / Super + Esc | Clipboard history / session actions in quickseek. |
 | Super + W | [quickdesk](https://github.com/Rymond044/quickdesk) raises desktop widgets above windows. Its editor saves a layout for each combination of monitors. |
 | Super + Tab / Ctrl + Tab | HyMission’s overview of all workspaces / the current workspace. |
+| Super + Shift + L | Cycle all workspaces through Dwindle, Master, Scrolling and Monocle. Config reload resets the layout to Dwindle. |
 | Super + Shift + S | HyprCapture’s capture interface. |
 | Super + arrow / Super + Shift + arrow | Move focus / move a window in that direction, crossing monitors at the edge. |
 
