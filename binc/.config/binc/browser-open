@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Открыть ссылку/файл в Chromium и перейти к его окну в Hyprland."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def browser_windows():
+    try:
+        result = subprocess.run(
+            ["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=1
+        )
+        return [
+            window
+            for window in json.loads(result.stdout)
+            if window.get("class") == "chromium" and window.get("mapped")
+        ]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+
+def main():
+    command = ["chromium", *sys.argv[1:]]
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        os.execvp(command[0], command)
+
+    previous = {window["address"] for window in browser_windows()}
+    process = subprocess.Popen(command)
+    # Уже запущенный Chromium принимает аргументы через IPC и завершает новый процесс.
+    # При первом запуске ждём только появления окна, а не закрытия всего браузера.
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        windows = browser_windows()
+        new = [window for window in windows if window["address"] not in previous]
+        status = process.poll()
+        if status is not None and status != 0:
+            return status
+        if new or (status == 0 and windows):
+            candidates = new or windows
+            target = min(
+                candidates,
+                key=lambda window: window.get("focusHistoryID", -1)
+                if window.get("focusHistoryID", -1) >= 0
+                else sys.maxsize,
+            )
+            # Фокусируем окно по адресу: его монитор и workspace определяет Hyprland.
+            selector = json.dumps("address:" + target["address"])
+            try:
+                subprocess.run(
+                    ["hyprctl", "dispatch", "hl.dsp.focus({window=" + selector + "})"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return 0
+        time.sleep(0.1)
+    return process.poll() or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
